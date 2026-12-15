@@ -1,0 +1,68 @@
+
+/* Obsidian Studio — global application styling */
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+  background: #090909;
+  color: #eeeeea;
+}
+
+button {
+  cursor: pointer;
+}
+
+::selection {
+  background: rgba(201, 164, 92, 0.3);
+  color: #ffffff;
+}
+
+/* Subtle, consistent scrollbars */
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #454039 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #454039;
+  border-radius: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Smooth interaction feedback */
+
+button,
+input,
+textarea {
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid #c9a45c;
+  outline-offset: 2px;
+}

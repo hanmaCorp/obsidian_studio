@@ -1,0 +1,570 @@
+
+export {}
+
+declare global {
+  interface ChatGPTViewBounds {
+    x: number
+    y: number
+    width: number
+    height: number
+  }
+
+  interface ChatGPTViewResult {
+    visible: boolean
+  }
+
+  interface HandoffFileInput {
+    path: string
+    action: 'create' | 'update'
+    content: string
+  }
+
+  interface HandoffPackageInput {
+    title: string
+    summary: string
+    files: HandoffFileInput[]
+  }
+
+  interface StagedHandoffPackage {
+    id: string
+    title: string
+    summary: string
+    files: {
+      path: string
+      action: 'create' | 'update'
+      bytes: number
+    }[]
+    createdAt: number
+    status: 'awaiting-review'
+  }
+
+  interface HandoffApplyResult {
+    applied: true
+    packageId: string
+    title: string
+    filesApplied: number
+    backupsCreated: number
+    backupDirectory: string | null
+  }
+
+  interface HandoffBackupSummary {
+    packageId: string
+    title: string
+    workspaceRoot: string
+    createdAt: number
+    files: {
+      path: string
+      bytes: number
+    }[]
+  }
+
+  interface HandoffRestoreResult {
+    restored: true
+    packageId: string
+    path: string
+    bytesRestored: number
+    safetyBackupPath: string
+  }
+
+  interface HandoffDiffPreviewFile {
+    path: string
+    action: 'create' | 'update'
+    originalContent: string | null
+    proposedContent: string
+    originalBytes: number
+    proposedBytes: number
+    originalSha256: string | null
+  }
+
+  interface HandoffDiffPreview {
+    packageId: string
+    title: string
+    summary: string
+    workspaceRoot: string
+    createdAt: number
+    files: HandoffDiffPreviewFile[]
+  }
+
+  type ProjectPackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun'
+
+  type ProjectTestScriptName =
+    | 'test'
+    | 'build'
+    | 'lint'
+    | 'typecheck'
+    | 'check'
+    | 'test:unit'
+    | 'test:e2e'
+
+  interface ProjectTestScriptSummary {
+    planId: string
+    name: ProjectTestScriptName
+    script: string
+    command: string
+    packageManager: ProjectPackageManager
+  }
+
+  interface ProjectTestInspection {
+    workspaceRoot: string
+    projectType: 'node' | 'unsupported'
+    packageManager: ProjectPackageManager | null
+    scripts: ProjectTestScriptSummary[]
+    notice: string | null
+  }
+
+  interface ProjectTestRunResult {
+    planId: string
+    scriptName: ProjectTestScriptName
+    command: string
+    success: boolean
+    exitCode: number | null
+    signal: string | null
+    timedOut: boolean
+    durationMs: number
+    stdout: string
+    stderr: string
+    outputTruncated: boolean
+  }
+
+  interface ProjectFileInventoryEntry {
+    path: string
+    name: string
+    extension: string
+    language: string
+    sizeBytes: number
+    modifiedAt: number
+  }
+
+  interface ProjectIntelligenceScanResult {
+    workspaceRoot: string
+    scannedAt: number
+    complete: boolean
+    files: ProjectFileInventoryEntry[]
+    summary: {
+      filesScanned: number
+      directoriesScanned: number
+      totalBytes: number
+      skippedDirectories: number
+      skippedFiles: number
+    }
+    notice: string | null
+  }
+
+
+  type ProjectSymbolKind =
+    | 'class'
+    | 'interface'
+    | 'function'
+    | 'method'
+    | 'variable'
+    | 'constant'
+    | 'type'
+    | 'enum'
+    | 'import'
+    | 'export'
+
+  interface ProjectSymbolEntry {
+    name: string
+    kind: ProjectSymbolKind
+    path: string
+    line: number
+    column: number
+    endLine: number
+    exported: boolean
+    containerName: string | null
+    detail: string | null
+  }
+
+  interface ProjectImportEntry {
+    path: string
+    moduleSpecifier: string
+    line: number
+    names: string[]
+    isTypeOnly: boolean
+  }
+
+  interface ProjectSymbolIndexResult {
+    workspaceRoot: string
+    indexedAt: number
+    complete: boolean
+    symbols: ProjectSymbolEntry[]
+    imports: ProjectImportEntry[]
+    summary: {
+      sourceFilesScanned: number
+      symbolsFound: number
+      importsFound: number
+      unsupportedFiles: number
+      skippedFiles: number
+    }
+    notice: string | null
+  }
+
+  type ProjectDependencyNodeKind = 'file' | 'package' | 'builtin'
+
+  interface ProjectDependencyNode {
+    id: string
+    label: string
+    kind: ProjectDependencyNodeKind
+    path: string | null
+    language: string | null
+    importCount: number
+    importedByCount: number
+  }
+
+  interface ProjectDependencyEdge {
+    id: string
+    source: string
+    target: string
+    moduleSpecifier: string
+    line: number
+  }
+
+  interface ProjectDependencyGraphResult {
+    workspaceRoot: string
+    generatedAt: number
+    complete: boolean
+    nodes: ProjectDependencyNode[]
+    edges: ProjectDependencyEdge[]
+    unresolved: Array<{
+      sourcePath: string
+      moduleSpecifier: string
+      line: number
+    }>
+    summary: {
+      filesIncluded: number
+      internalDependencies: number
+      externalPackages: number
+      builtInModules: number
+      unresolvedImports: number
+      circularDependencies: number
+    }
+    notice: string | null
+  }
+
+  type ProjectMemoryCategory =
+    | 'architecture'
+    | 'convention'
+    | 'decision'
+    | 'task'
+    | 'note'
+
+  type ProjectMemorySource = 'user' | 'generated'
+
+  interface ProjectMemoryRecord {
+    id: string
+    category: ProjectMemoryCategory
+    title: string
+    content: string
+    source: ProjectMemorySource
+    createdAt: number
+    updatedAt: number
+  }
+
+  interface ProjectMemoryResult {
+    workspaceRoot: string
+    workspaceId: string
+    version: 1
+    createdAt: number
+    updatedAt: number
+    records: ProjectMemoryRecord[]
+    notice: string | null
+  }
+
+  interface ProjectMemoryInput {
+    id?: string
+    category: ProjectMemoryCategory
+    title: string
+    content: string
+  }
+
+  interface OllamaMessage {
+    role: 'system' | 'user' | 'assistant'
+    content: string
+  }
+
+  interface OllamaModel {
+    name: string
+    model: string
+    size: number
+    modified_at: string
+    digest?: string
+    details?: {
+      format?: string
+      family?: string
+      parameter_size?: string
+      quantization_level?: string
+    }
+  }
+
+  interface OllamaChatResponse {
+    model: string
+    message: OllamaMessage
+    done: boolean
+  }
+
+  interface OllamaStreamToken {
+    requestId: string
+    token: string
+  }
+
+  interface OllamaStreamDone {
+    requestId: string
+    response: OllamaChatResponse
+  }
+
+  interface OllamaStreamError {
+    requestId: string | null
+    error: string
+  }
+
+  interface OllamaStreamCancelled {
+    requestId: string
+  }
+
+
+  type ProjectContextRetrievalMethod = 'hybrid'
+
+  type ProjectContextSourceKind =
+    | 'file'
+    | 'symbol'
+    | 'dependency'
+    | 'memory'
+    | 'source-excerpt'
+
+  interface ProjectContextRetrievalRequest {
+    query: string
+    maxFiles?: number
+    maxSymbols?: number
+    maxMemories?: number
+    maxSourceExcerptCharacters?: number
+    maxTotalCharacters?: number
+    includeDependencies?: boolean
+    includeMemories?: boolean
+    includeSourceExcerpts?: boolean
+  }
+
+  interface ProjectContextFileReference {
+    path: string
+    reason: string
+    relevanceScore: number
+    sizeBytes: number
+    language: string
+  }
+
+  interface ProjectContextSymbolReference {
+    name: string
+    kind: ProjectSymbolKind
+    path: string
+    line: number
+    endLine: number
+    exported: boolean
+    reason: string
+    relevanceScore: number
+  }
+
+  interface ProjectContextDependencyReference {
+    sourcePath: string
+    targetPath: string
+    moduleSpecifier: string
+    line: number
+    reason: string
+  }
+
+  interface ProjectContextMemoryReference {
+    id: string
+    category: ProjectMemoryCategory
+    title: string
+    content: string
+    updatedAt: number
+    reason: string
+    relevanceScore: number
+  }
+
+  interface ProjectContextSourceExcerpt {
+    path: string
+    startLine: number
+    endLine: number
+    content: string
+    reason: string
+  }
+
+  interface ProjectContextRetrievalWarning {
+    code:
+      | 'INDEX_UNAVAILABLE'
+      | 'INDEX_STALE'
+      | 'MEMORY_UNAVAILABLE'
+      | 'SOURCE_LIMIT_REACHED'
+      | 'CONTEXT_LIMIT_REACHED'
+      | 'UNSUPPORTED_QUERY'
+    message: string
+  }
+
+  interface ProjectContextPackage {
+    workspaceRoot: string
+    query: string
+    generatedAt: number
+    retrievalMethod: ProjectContextRetrievalMethod
+    architecture: ProjectContextMemoryReference[]
+    relevantFiles: ProjectContextFileReference[]
+    symbols: ProjectContextSymbolReference[]
+    dependencies: ProjectContextDependencyReference[]
+    projectMemories: ProjectContextMemoryReference[]
+    sourceExcerpts: ProjectContextSourceExcerpt[]
+    warnings: ProjectContextRetrievalWarning[]
+    metadata: {
+      filesIncluded: number
+      symbolsIncluded: number
+      memoriesIncluded: number
+      sourceExcerptsIncluded: number
+      totalCharacters: number
+      truncated: boolean
+    }
+  }
+
+  interface Window {
+    electronAPI: {
+      platform: string
+
+      app: {
+        getName: () => string
+      }
+
+      workspace: {
+        openDirectory: () => Promise<string | null>
+
+        readDirectory: (
+          relativePath?: string,
+        ) => Promise<
+          {
+            name: string
+            type: 'directory' | 'file' | 'other'
+            path: string
+          }[]
+        >
+
+        readFile: (
+          relativePath: string,
+        ) => Promise<{
+          path: string
+          content: string
+        }>
+
+        saveFile: (
+          relativePath: string,
+          content: string,
+        ) => Promise<{
+          path: string
+          bytesWritten: number
+        }>
+      }
+
+      projectIntelligence: {
+        /** Read-only inventory of the currently selected workspace. */
+        scan: () => Promise<ProjectIntelligenceScanResult>
+
+        /** Read-only TypeScript/JavaScript AST symbol index for the selected workspace. */
+        indexSymbols: () => Promise<ProjectSymbolIndexResult>
+
+        /** Build a read-only dependency graph from indexed project imports. */
+        buildDependencyGraph: () => Promise<ProjectDependencyGraphResult>
+
+        /** Read persistent memory isolated to the currently selected workspace. */
+        getMemory: () => Promise<ProjectMemoryResult>
+
+        /** Create or update a user-authored memory record for this workspace. */
+        saveMemory: (input: ProjectMemoryInput) => Promise<ProjectMemoryResult>
+
+        /** Delete one memory record from the currently selected workspace. */
+        deleteMemory: (recordId: string) => Promise<ProjectMemoryResult>
+
+        /** Retrieve explainable, workspace-scoped context for an AI task. */
+        retrieveContext: (
+          request: ProjectContextRetrievalRequest,
+        ) => Promise<ProjectContextPackage>
+      }
+
+      handoff: {
+        stage: (
+          handoffPackage: HandoffPackageInput,
+        ) => Promise<StagedHandoffPackage>
+
+        preview: (
+          packageId: string,
+        ) => Promise<HandoffDiffPreview>
+
+        apply: (
+          packageId: string,
+        ) => Promise<HandoffApplyResult>
+
+        listBackups: () => Promise<HandoffBackupSummary[]>
+
+        restore: (
+          packageId: string,
+          filePath: string,
+        ) => Promise<HandoffRestoreResult>
+
+        discard: (
+          packageId: string,
+        ) => Promise<{ discarded: boolean }>
+      }
+
+      testRunner: {
+        /** Inspect supported package scripts without executing project code. */
+        inspect: () => Promise<ProjectTestInspection>
+
+        /** Execute a short-lived inspection plan after explicit user approval. */
+        run: (planId: string) => Promise<ProjectTestRunResult>
+      }
+
+      chatgpt: {
+        show: (bounds: ChatGPTViewBounds) => Promise<ChatGPTViewResult>
+        hide: () => Promise<ChatGPTViewResult>
+        setBounds: (bounds: ChatGPTViewBounds) => Promise<void>
+        reload: () => Promise<void>
+        goBack: () => Promise<void>
+        goForward: () => Promise<void>
+      }
+
+      ollama: {
+        getStatus: () => Promise<{
+          connected: boolean
+          version: string | null
+          error?: string
+        }>
+
+        getModels: () => Promise<OllamaModel[]>
+
+        chat: (
+          model: string,
+          messages: OllamaMessage[],
+        ) => Promise<OllamaChatResponse>
+
+        startStream: (
+          requestId: string,
+          model: string,
+          messages: OllamaMessage[],
+        ) => void
+
+        cancelStream: (
+          requestId: string,
+        ) => void
+
+        onStreamToken: (
+          callback: (data: OllamaStreamToken) => void,
+        ) => () => void
+
+        onStreamDone: (
+          callback: (data: OllamaStreamDone) => void,
+        ) => () => void
+
+        onStreamError: (
+          callback: (data: OllamaStreamError) => void,
+        ) => () => void
+
+        onStreamCancelled: (
+          callback: (data: OllamaStreamCancelled) => void,
+        ) => () => void
+      }
+    }
+  }
+}

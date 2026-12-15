@@ -1,0 +1,26 @@
+{
+  "name": "@obsidian-studio/desktop",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "main": "dist-electron/main/main.js",
+  "scripts": {
+    "dev": "concurrently -k \"vite\" \"wait-on http://localhost:5173 && electron .\"",
+    "dev:web": "vite",
+    "build:electron": "tsc -p electron/tsconfig.json",
+    "build:renderer": "tsc -b && vite build",
+    "build": "npm run build:electron && npm run build:renderer",
+    "preview": "vite preview",
+    "start:electron": "electron ."
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0",
+    "electron": "^45.6.1",
+    "wait-on": "^9.5.1"
+  },
+  "dependencies": {
+    "@monaco-editor/react": "^4.7.0",
+    "monaco-editor": "^0.58.0",
+    "typescript": "~6.0.3"
+  }
+}
