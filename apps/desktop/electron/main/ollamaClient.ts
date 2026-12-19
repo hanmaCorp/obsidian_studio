@@ -29,6 +29,18 @@ interface OllamaVersionResponse {
   version: string
 }
 
+export interface OllamaRunningModel {
+  name: string
+  model?: string
+  size?: number
+  size_vram?: number
+  expires_at?: string
+}
+
+interface OllamaPsResponse {
+  models?: OllamaRunningModel[]
+}
+
 export interface OllamaChatResponse {
   model: string
   message: OllamaMessage
@@ -48,10 +60,11 @@ interface OllamaStreamChunk {
 async function ollamaRequest<T>(
   endpoint: string,
   options: RequestInit = {},
+  timeoutMs = OLLAMA_TIMEOUT,
 ): Promise<T> {
   const response = await fetch(`${OLLAMA_BASE_URL}${endpoint}`, {
     ...options,
-    signal: AbortSignal.timeout(OLLAMA_TIMEOUT),
+    signal: AbortSignal.timeout(timeoutMs),
     headers: {
       'Content-Type': 'application/json',
       ...options.headers,
@@ -101,6 +114,31 @@ export async function getOllamaModels(): Promise<OllamaModel[]> {
   return result.models ?? []
 }
 
+
+/** Models currently resident in the Ollama runtime (not merely installed). */
+export async function getOllamaRunningModels(): Promise<OllamaRunningModel[]> {
+  const result = await ollamaRequest<OllamaPsResponse>('/api/ps', { method: 'GET' })
+  return result.models ?? []
+}
+
+/** Load and retain a model until explicitly unloaded or Ollama exits. */
+export async function loadOllamaModel(model: string): Promise<void> {
+  if (!model.trim()) throw new Error('Please select an Ollama model.')
+  await ollamaRequest('/api/generate', {
+    method: 'POST',
+    body: JSON.stringify({ model, prompt: '', stream: false, keep_alive: -1 }),
+  })
+}
+
+/** Unload a model from memory without deleting its downloaded files. */
+export async function unloadOllamaModel(model: string): Promise<void> {
+  if (!model.trim()) return
+  await ollamaRequest('/api/generate', {
+    method: 'POST',
+    body: JSON.stringify({ model, prompt: '', stream: false, keep_alive: 0 }),
+  })
+}
+
 /**
  * Existing non-streaming chat function.
  * Kept for backward compatibility.
@@ -108,6 +146,13 @@ export async function getOllamaModels(): Promise<OllamaModel[]> {
 export async function sendOllamaMessage(
   model: string,
   messages: OllamaMessage[],
+  timeoutMs = OLLAMA_TIMEOUT,
+  requestOptions?: {
+    temperature?: number
+    numPredict?: number
+    keepAlive?: string
+    jsonMode?: boolean
+  },
 ): Promise<OllamaChatResponse> {
   if (!model.trim()) {
     throw new Error('Please select an Ollama model.')
@@ -123,8 +168,22 @@ export async function sendOllamaMessage(
       model,
       messages,
       stream: false,
+      ...(requestOptions?.jsonMode ? { format: 'json' } : {}),
+      keep_alive: requestOptions?.keepAlive ?? -1,
+      ...(requestOptions?.temperature !== undefined || requestOptions?.numPredict !== undefined
+        ? {
+            options: {
+              ...(requestOptions.temperature !== undefined
+                ? { temperature: requestOptions.temperature }
+                : {}),
+              ...(requestOptions.numPredict !== undefined
+                ? { num_predict: requestOptions.numPredict }
+                : {}),
+            },
+          }
+        : {}),
     }),
-  })
+  }, timeoutMs)
 }
 
 /**
@@ -179,6 +238,7 @@ export async function sendOllamaMessageStream(
         model,
         messages,
         stream: true,
+        keep_alive: -1,
       }),
       signal: controller.signal,
     })

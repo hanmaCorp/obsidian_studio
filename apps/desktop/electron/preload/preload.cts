@@ -13,6 +13,94 @@ interface ChatGPTViewResult {
   visible: boolean
 }
 
+
+interface CodexConnectionResult {
+  connected: boolean
+  authMethod: string | null
+}
+
+interface CodexThread {
+  id: string
+  cwd: string
+}
+
+interface CodexStreamDelta {
+  requestId: string
+  delta: string
+}
+
+interface CodexStreamDone {
+  requestId: string
+  response: string
+  threadId: string
+}
+
+interface CodexStreamError {
+  requestId: string | null
+  error: string
+}
+
+interface CodexConnectionLost {
+  error: string
+}
+
+interface AiderTaskStatus {
+  taskId: string
+  branch: string
+  worktreePath: string
+  startedAt: number
+}
+
+interface AiderInstallResult {
+  installed: true
+  version: string | null
+  output: string
+}
+
+interface AiderStatus {
+  installed: boolean
+  version: string | null
+  ollamaConnected: boolean
+  model: string
+  activeTasks: AiderTaskStatus[]
+}
+
+interface AiderTaskStartResult {
+  taskId: string
+  branch: string
+  worktreePath: string
+  model: string
+}
+
+interface AiderOutput {
+  taskId: string
+  text: string
+}
+
+interface AiderTaskComplete {
+  taskId: string
+  success: boolean
+  exitCode: number | null
+  signal: NodeJS.Signals | null
+  durationMs: number
+  output: string
+  worktreePath: string
+  branch: string
+}
+
+interface AiderTaskError {
+  taskId: string
+  error: string
+}
+
+interface OllamaRunningModel {
+  name: string
+  model?: string
+  size?: number
+  size_vram?: number
+  expires_at?: string
+}
+
 interface OllamaMessage {
   role: 'system' | 'user' | 'assistant'
   content: string
@@ -477,6 +565,85 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('chatgpt:go-forward'),
   },
 
+  aider: {
+    /** Install or update Aider using the managed user-level installer. */
+    install: (): Promise<AiderInstallResult> =>
+      ipcRenderer.invoke('aider:install'),
+
+    /** Check Aider installation, Ollama connectivity, model and active tasks. */
+    getStatus: (): Promise<AiderStatus> =>
+      ipcRenderer.invoke('aider:get-status'),
+
+    /** Start an isolated Aider task in its own Git worktree. */
+    startTask: (input: { taskId: string; prompt: string }): Promise<AiderTaskStartResult> =>
+      ipcRenderer.invoke('aider:start-task', input),
+
+    /** Cancel the specified running task owned by this window. */
+    cancelTask: (taskId: string): Promise<{ cancelled: boolean }> =>
+      ipcRenderer.invoke('aider:cancel-task', taskId),
+
+    onOutput: (callback: (data: AiderOutput) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: AiderOutput) => callback(data)
+      ipcRenderer.on('aider:output', listener)
+      return () => ipcRenderer.removeListener('aider:output', listener)
+    },
+
+    onComplete: (callback: (data: AiderTaskComplete) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: AiderTaskComplete) => callback(data)
+      ipcRenderer.on('aider:complete', listener)
+      return () => ipcRenderer.removeListener('aider:complete', listener)
+    },
+
+    onError: (callback: (data: AiderTaskError) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: AiderTaskError) => callback(data)
+      ipcRenderer.on('aider:error', listener)
+      return () => ipcRenderer.removeListener('aider:error', listener)
+    },
+  },
+
+  codex: {
+    connect: (): Promise<CodexConnectionResult> =>
+      ipcRenderer.invoke('codex:connect'),
+
+    startReadOnlyThread: (): Promise<CodexThread> =>
+      ipcRenderer.invoke('codex:start-read-only-thread'),
+
+    sendStream: (requestId: string, message: string): void => {
+      ipcRenderer.send('codex:send-stream', requestId, message)
+    },
+
+    cancelStream: (requestId: string): void => {
+      ipcRenderer.send('codex:cancel-stream', requestId)
+    },
+
+    disconnect: (): Promise<{ connected: false }> =>
+      ipcRenderer.invoke('codex:disconnect'),
+
+    onStreamDelta: (callback: (data: CodexStreamDelta) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: CodexStreamDelta) => callback(data)
+      ipcRenderer.on('codex:stream:delta', listener)
+      return () => ipcRenderer.removeListener('codex:stream:delta', listener)
+    },
+
+    onStreamDone: (callback: (data: CodexStreamDone) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: CodexStreamDone) => callback(data)
+      ipcRenderer.on('codex:stream:done', listener)
+      return () => ipcRenderer.removeListener('codex:stream:done', listener)
+    },
+
+    onStreamError: (callback: (data: CodexStreamError) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: CodexStreamError) => callback(data)
+      ipcRenderer.on('codex:stream:error', listener)
+      return () => ipcRenderer.removeListener('codex:stream:error', listener)
+    },
+
+    onConnectionLost: (callback: (data: CodexConnectionLost) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: CodexConnectionLost) => callback(data)
+      ipcRenderer.on('codex:connection-lost', listener)
+      return () => ipcRenderer.removeListener('codex:connection-lost', listener)
+    },
+  },
+
   ollama: {
     getStatus: (): Promise<{
       connected: boolean
@@ -486,6 +653,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
     getModels: (): Promise<OllamaModel[]> =>
       ipcRenderer.invoke('ollama:get-models'),
+
+    getRunningModels: (): Promise<OllamaRunningModel[]> =>
+      ipcRenderer.invoke('ollama:get-running-models'),
+
+    switchModel: (model: string): Promise<{ activeModel: string; unloadedModels: string[] }> =>
+      ipcRenderer.invoke('ollama:switch-model', model),
+
+    killAll: (): Promise<{ stopped: true; unloadedModels: string[] }> =>
+      ipcRenderer.invoke('ollama:kill-all'),
 
     chat: (
       model: string,

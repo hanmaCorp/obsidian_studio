@@ -8,9 +8,15 @@ import path from 'node:path'
 import * as ts from 'typescript'
 import { fileURLToPath } from 'node:url'
 
+import type { ChildProcess } from 'node:child_process'
+
+import { CodexAppServerClient } from './codexAppServerClient.js'
 import {
   getOllamaStatus,
   getOllamaModels,
+  getOllamaRunningModels,
+  loadOllamaModel,
+  unloadOllamaModel,
   sendOllamaMessage,
   sendOllamaMessageStream,
   type OllamaMessage,
@@ -19,6 +25,18 @@ import {
   getExecutionFlowFocusRanges,
   isExecutionFlowEventListener,
 } from './projectContextStageCoverage.js'
+import { generateContextPlan } from './contextPlanner/index.js'
+import { exploreRepository } from './projectContext/repositoryExplorer/index.js'
+import {
+  buildProjectExecutionFlow,
+  type ProjectExecutionFunction,
+} from './projectContext/executionFlow.js'
+import {
+  getProjectContextTokens,
+  scoreProjectContextText,
+  getProjectContextReason,
+  getProjectContextFilePenalty,
+} from './projectContext/textUtils.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -58,6 +76,7 @@ interface ProjectIntelligenceScanResult {
   scannedAt: number
   complete: boolean
   files: ProjectFileInventoryEntry[]
+  directories: string[]
   summary: {
     filesScanned: number
     directoriesScanned: number
@@ -204,6 +223,12 @@ interface GitIgnoreRule {
 interface ActiveOllamaStream {
   controller: AbortController
   senderId: number
+  completion: Promise<void>
+}
+
+interface ActiveCodexStream {
+  requestId: string
+  sender: Electron.WebContents
 }
 
 interface HandoffFileInput {
@@ -334,8 +359,77 @@ interface HandoffBackupSummary {
 }
 
 const activeOllamaStreams = new Map<string, ActiveOllamaStream>()
+let ollamaRuntimeQueue: Promise<void> = Promise.resolve()
+let ollamaRuntimePending = 0
+let ollamaKillSwitchActive = false
+let ollamaKillSwitchPromise: Promise<{ stopped: true; unloadedModels: string[] }> | null = null
+
+function withOllamaRuntimeLock<T>(operation: () => Promise<T>): Promise<T> {
+  ollamaRuntimePending += 1
+  const result = ollamaRuntimeQueue.then(operation, operation)
+  ollamaRuntimeQueue = result.then(() => undefined, () => undefined)
+  return result.finally(() => { ollamaRuntimePending = Math.max(0, ollamaRuntimePending - 1) })
+}
+
+async function waitForOllamaModels(expectedNames: string[], attempts = 20): Promise<void> {
+  const expected = new Set(expectedNames)
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const running = await getOllamaRunningModels()
+    const names = new Set(running.map((item) => item.name || item.model || ''))
+    if (names.size === expected.size && [...expected].every((name) => names.has(name))) return
+    await new Promise((resolve) => setTimeout(resolve, 250))
+  }
+  const remaining = await getOllamaRunningModels()
+  throw new Error(`Ollama runtime did not reach the requested state. Still running: ${remaining.map((item) => item.name).join(', ') || 'unknown'}`)
+}
+
+async function ensureOnlyOllamaModelLoaded(model: string): Promise<string[]> {
+  const running = await getOllamaRunningModels()
+  const names = running.map((item) => item.name || item.model || '').filter(Boolean)
+  const unloaded: string[] = []
+  for (const name of names) {
+    if (name !== model) {
+      await unloadOllamaModel(name)
+      unloaded.push(name)
+    }
+  }
+  await waitForOllamaModels(names.filter((name) => name === model))
+  const stillRunning = await getOllamaRunningModels()
+  if (!stillRunning.some((item) => (item.name || item.model) === model)) {
+    await loadOllamaModel(model)
+  }
+  await waitForOllamaModels([model])
+  return unloaded
+}
+let codexClient: CodexAppServerClient | null = null
+let codexAuthMethod: string | null = null
+let codexThreadId: string | null = null
+let activeCodexStream: ActiveCodexStream | null = null
 const stagedHandoffPackages = new Map<string, StagedHandoffPackage>()
 const applyingHandoffPackages = new Set<string>()
+
+
+interface ActiveAiderTask {
+  id: string
+  sender: Electron.WebContents
+  process: ChildProcess
+  worktreePath: string
+  branch: string
+  output: string
+  stdout: string
+  stderr: string
+  startedAt: number
+}
+
+const activeAiderTasks = new Map<string, ActiveAiderTask>()
+const AIDER_MODEL = 'ollama_chat/gemma4:e4b'
+const AIDER_MAX_PROMPT_LENGTH = 20_000
+const AIDER_MAX_OUTPUT_CHARS = 500_000
+const AIDER_COPY_EXCLUDED_DIRECTORIES = new Set([
+  '.git', '.hg', '.svn', 'node_modules', 'bower_components', 'vendor',
+  'dist', 'build', 'out', 'coverage', '.next', '.nuxt', '.output',
+  '.turbo', '.cache', '.venv', 'venv', '__pycache__',
+])
 
 const projectTestPlans = new Map<string, ProjectTestPlan>()
 let projectTestRunActive = false
@@ -352,6 +446,7 @@ const MAX_PROJECT_TEST_OUTPUT_CHARS = 500_000
 const MAX_PACKAGE_JSON_SIZE = 1024 * 1024
 
 const PROJECT_SCAN_MAX_FILES = 20_000
+const PROJECT_SCAN_MAX_DIRECTORIES = 20_000
 const PROJECT_SCAN_MAX_DEPTH = 32
 const PROJECT_SCAN_TIMEOUT_MS = 15_000
 const PROJECT_SCAN_MAX_GITIGNORE_SIZE = 256 * 1024
@@ -502,7 +597,7 @@ function detectProjectLanguage(fileName: string): { extension: string; language:
   return { extension, language: specialNames[baseName] ?? languages[extension] ?? 'Other' }
 }
 
-async function scanProjectWorkspace(): Promise<ProjectIntelligenceScanResult> {
+async function scanProjectWorkspace(options: { includeGeneratedDirectories?: boolean } = {}): Promise<ProjectIntelligenceScanResult> {
   if (!workspaceRoot) throw new Error('Open a workspace before scanning the project.')
   if (projectTestRunActive || applyingHandoffPackages.size > 0) {
     throw new Error('Another workspace operation is in progress. Try scanning again after it finishes.')
@@ -514,13 +609,14 @@ async function scanProjectWorkspace(): Promise<ProjectIntelligenceScanResult> {
 
   const startedAt = Date.now()
   const files: ProjectFileInventoryEntry[] = []
+  const directoryPaths: string[] = []
   let directoriesScanned = 0
   let totalBytes = 0
   let skippedDirectories = 0
   let skippedFiles = 0
   let complete = true
-  const walk = async (absoluteDirectory: string, relativeDirectory: string, depth: number, inheritedRules: GitIgnoreRule[]): Promise<void> => {
-    if (Date.now() - startedAt > PROJECT_SCAN_TIMEOUT_MS || files.length >= PROJECT_SCAN_MAX_FILES) {
+  const walk = async (absoluteDirectory: string, relativeDirectory: string, depth: number, inheritedRules: GitIgnoreRule[], indexFiles: boolean): Promise<void> => {
+    if (Date.now() - startedAt > PROJECT_SCAN_TIMEOUT_MS || files.length >= PROJECT_SCAN_MAX_FILES || directoryPaths.length >= PROJECT_SCAN_MAX_DIRECTORIES) {
       complete = false
       return
     }
@@ -539,7 +635,7 @@ async function scanProjectWorkspace(): Promise<ProjectIntelligenceScanResult> {
     const entries = await fs.readdir(absoluteDirectory, { withFileTypes: true })
     entries.sort((a, b) => a.name.localeCompare(b.name))
     for (const entry of entries) {
-      if (Date.now() - startedAt > PROJECT_SCAN_TIMEOUT_MS || files.length >= PROJECT_SCAN_MAX_FILES) {
+      if (Date.now() - startedAt > PROJECT_SCAN_TIMEOUT_MS || files.length >= PROJECT_SCAN_MAX_FILES || directoryPaths.length >= PROJECT_SCAN_MAX_DIRECTORIES) {
         complete = false
         return
       }
@@ -550,20 +646,36 @@ async function scanProjectWorkspace(): Promise<ProjectIntelligenceScanResult> {
         continue
       }
       if (entry.isDirectory()) {
-        if (PROJECT_SCAN_EXCLUDED_DIRECTORIES.has(entry.name.toLowerCase()) || isIgnoredByGitRules(relativePath, true, localRules)) {
-          skippedDirectories += 1
-          continue
-        }
+        const normalizedRelativePath = relativePath.replace(/\\/g, '/').toLowerCase()
+        const isDistRoot = normalizedRelativePath === 'dist'
+        const isInsideExplicitlyIncludedDist = options.includeGeneratedDirectories === true &&
+          (isDistRoot || normalizedRelativePath.startsWith('dist/'))
+        const directoryIsExcluded = (!isDistRoot && PROJECT_SCAN_EXCLUDED_DIRECTORIES.has(entry.name.toLowerCase())) ||
+          (!isInsideExplicitlyIncludedDist && isIgnoredByGitRules(relativePath, true, localRules))
+
+        // Keep a separate structural inventory of every real directory, including
+        // ignored/generated/dependency folders. Do not index their source files,
+        // but continue enumerating child directory names within the safety limits.
+        directoryPaths.push(relativePath.replace(/\\/g, '/'))
         if (depth >= PROJECT_SCAN_MAX_DEPTH) {
           skippedDirectories += 1
           complete = false
           continue
         }
-        await walk(path.join(absoluteDirectory, entry.name), relativePath, depth + 1, localRules)
-        if (!complete && (Date.now() - startedAt > PROJECT_SCAN_TIMEOUT_MS || files.length >= PROJECT_SCAN_MAX_FILES)) return
+        await walk(
+          path.join(absoluteDirectory, entry.name),
+          relativePath,
+          depth + 1,
+          indexFiles && !directoryIsExcluded ? localRules : [],
+          indexFiles && !directoryIsExcluded,
+        )
+        if (!complete && (Date.now() - startedAt > PROJECT_SCAN_TIMEOUT_MS || files.length >= PROJECT_SCAN_MAX_FILES || directoryPaths.length >= PROJECT_SCAN_MAX_DIRECTORIES)) return
         continue
       }
-      if (!entry.isFile() || isIgnoredByGitRules(relativePath, false, localRules)) {
+      const normalizedFilePath = relativePath.replace(/\\/g, '/').toLowerCase()
+      const isInsideExplicitlyIncludedDist = options.includeGeneratedDirectories === true &&
+        normalizedFilePath.startsWith('dist/')
+      if (!entry.isFile() || !indexFiles || (!isInsideExplicitlyIncludedDist && isIgnoredByGitRules(relativePath, false, localRules))) {
         skippedFiles += 1
         continue
       }
@@ -593,12 +705,13 @@ async function scanProjectWorkspace(): Promise<ProjectIntelligenceScanResult> {
     }
   }
 
-  await walk(realRoot, '', 0, [])
+  await walk(realRoot, '', 0, [], true)
   return {
     workspaceRoot: realRoot,
     scannedAt: Date.now(),
     complete,
     files,
+    directories: directoryPaths.sort((a, b) => a.localeCompare(b)),
     summary: { filesScanned: files.length, directoriesScanned, totalBytes, skippedDirectories, skippedFiles },
     notice: complete ? null : 'Scan reached a safety limit. The inventory may be incomplete; run another scan after narrowing the workspace or excluding more folders.',
   }
@@ -2079,6 +2192,453 @@ function createWindow(): void {
   })
 }
 
+// Aider task runner. Each task gets a separate Git worktree so the user's
+// original checkout and its uncommitted changes are never modified.
+function assertAuthorizedAiderSender(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): void {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Unauthorized Aider request.')
+  }
+}
+
+function appendAiderOutput(task: ActiveAiderTask, chunk: unknown, stream: 'stdout' | 'stderr' | 'system' = 'stdout'): void {
+  const rawText = String(chunk ?? '')
+  if (!rawText) return
+  const text = stream === 'stderr'
+    ? `[stderr] ${rawText}`
+    : stream === 'system'
+      ? rawText
+      : rawText
+  if (stream === 'stdout') task.stdout = (task.stdout + rawText).slice(-AIDER_MAX_OUTPUT_CHARS)
+  if (stream === 'stderr') task.stderr = (task.stderr + rawText).slice(-AIDER_MAX_OUTPUT_CHARS)
+  task.output = (task.output + text).slice(-AIDER_MAX_OUTPUT_CHARS)
+  sendToRenderer(task.sender, 'aider:output', { taskId: task.id, text })
+}
+
+async function copyWorkspaceSnapshot(sourceRoot: string, destinationRoot: string): Promise<void> {
+  await fs.mkdir(destinationRoot, { recursive: true })
+  const copyDirectory = async (source: string, destination: string): Promise<void> => {
+    const entries = await fs.readdir(source, { withFileTypes: true })
+    for (const entry of entries) {
+      if (entry.isDirectory() && AIDER_COPY_EXCLUDED_DIRECTORIES.has(entry.name)) continue
+      if (entry.name === '.obsidian-studio') continue
+      const sourcePath = path.join(source, entry.name)
+      const destinationPath = path.join(destination, entry.name)
+      if (entry.isSymbolicLink()) continue
+      if (entry.isDirectory()) {
+        await fs.mkdir(destinationPath, { recursive: true })
+        await copyDirectory(sourcePath, destinationPath)
+      } else if (entry.isFile()) {
+        await fs.mkdir(path.dirname(destinationPath), { recursive: true })
+        await fs.copyFile(sourcePath, destinationPath)
+      }
+    }
+  }
+  await copyDirectory(sourceRoot, destinationRoot)
+}
+
+async function findAiderExecutable(): Promise<string | null> {
+  const candidates: string[] = []
+  const add = (candidate: string | undefined): void => {
+    if (candidate && !candidates.includes(candidate)) candidates.push(candidate)
+  }
+
+  // Prefer the application-managed virtual environment. This path is stable
+  // across repository switches and does not depend on the Electron PATH.
+  if (process.platform === 'win32') {
+    const managedExecutable = path.join(
+      app.getPath('userData'), 'aider-runtime', 'venv', 'Scripts', 'aider.exe',
+    )
+    add(managedExecutable)
+  }
+
+  // Also honor an existing user-wide Aider installation as a fallback.
+  if (process.platform === 'win32') {
+    for (const command of ['aider.exe']) {
+      const found = await new Promise<string | null>((resolve) => {
+        const child = spawn('where.exe', [command], {
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        })
+        let output = ''
+        child.stdout?.on('data', (chunk: Buffer) => { output += chunk.toString() })
+        child.once('error', () => resolve(null))
+        child.once('close', (code) => {
+          const match = output.split(/\r?\n/).map((line) => line.trim()).find(Boolean)
+          resolve(code === 0 && match ? match : null)
+        })
+      })
+      add(found ?? undefined)
+    }
+
+    const userProfile = process.env.USERPROFILE
+    const appData = process.env.APPDATA
+    const localAppData = process.env.LOCALAPPDATA
+    if (userProfile) {
+      for (const name of ['aider.exe']) {
+        add(path.join(userProfile, '.local', 'bin', name))
+        add(path.join(userProfile, 'bin', name))
+      }
+    }
+
+    // pip --user installs console scripts into the Python user-base Scripts
+    // directory. Search it directly rather than relying on Electron's stale PATH.
+    const pythonLaunchers: Array<{ command: string; prefix: string[] }> = [
+      { command: 'py', prefix: ['-3'] },
+      { command: 'python', prefix: [] },
+    ]
+    for (const launcher of pythonLaunchers) {
+      try {
+        const userBase = (await runAiderInstallerProcess(launcher.command, [
+          ...launcher.prefix, '-m', 'site', '--user-base',
+        ])).trim().split(/\r?\n/).pop()
+        if (userBase) {
+          for (const name of ['aider.exe']) {
+            add(path.join(userBase, 'Scripts', name))
+          }
+        }
+      } catch { /* Python launcher may not be installed or on PATH. */ }
+    }
+
+    // Also inspect the standard per-user Python install locations. This covers
+    // Python installs whose user-base query is unavailable to the Electron process.
+    for (const root of [appData, localAppData].filter((value): value is string => Boolean(value))) {
+      try {
+        const entries = await fs.readdir(root, { withFileTypes: true })
+        for (const entry of entries) {
+          if (!entry.isDirectory() || !/^Python\d{2,3}$/i.test(entry.name)) continue
+          for (const name of ['aider.exe']) {
+            add(path.join(root, entry.name, 'Scripts', name))
+          }
+        }
+      } catch { /* optional Python directory */ }
+    }
+  } else {
+    const locator = 'which'
+    const found = await new Promise<string | null>((resolve) => {
+      const child = spawn(locator, ['aider'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+      let output = ''
+      child.stdout?.on('data', (chunk: Buffer) => { output += chunk.toString() })
+      child.once('error', () => resolve(null))
+      child.once('close', (code) => {
+        const match = output.split(/\r?\n/).map((line) => line.trim()).find(Boolean)
+        resolve(code === 0 && match ? match : null)
+      })
+    })
+    add(found ?? undefined)
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const stat = await fs.stat(candidate)
+      if (stat.isFile()) return candidate
+    } catch { /* continue through known installation locations */ }
+  }
+  return null
+}
+
+async function runAiderInstallerProcess(command: string, args: string[]): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let output = ''
+    child.stdout?.on('data', (chunk: Buffer) => { output += chunk.toString() })
+    child.stderr?.on('data', (chunk: Buffer) => { output += chunk.toString() })
+    child.once('error', reject)
+    child.once('close', (code) => {
+      if (code === 0) resolve(output)
+      else reject(new Error(output.trim() || `${command} exited with code ${code}`))
+    })
+  })
+}
+
+async function installAiderManaged(): Promise<{ installed: true; version: string | null; output: string }> {
+  if (process.platform !== 'win32') {
+    throw new Error('Managed Aider installation is currently configured for Windows.')
+  }
+
+  const pythonLaunchers: Array<{ command: string; prefix: string[] }> = [
+    { command: 'py', prefix: ['-3'] },
+    { command: 'python', prefix: [] },
+  ]
+  const runtimeDirectory = path.join(app.getPath('userData'), 'aider-runtime')
+  const environmentDirectory = path.join(runtimeDirectory, 'venv')
+  const environmentPython = path.join(environmentDirectory, 'Scripts', 'python.exe')
+  const environmentAider = path.join(environmentDirectory, 'Scripts', 'aider.exe')
+  await fs.mkdir(runtimeDirectory, { recursive: true })
+
+  let installOutput = ''
+  let lastError: unknown = null
+  let pythonReady = false
+
+  // Create one app-owned virtual environment. It lives in Electron userData,
+  // not in a repository, so switching projects never triggers another install.
+  try {
+    await fs.access(environmentPython)
+    pythonReady = true
+  } catch { /* create it below */ }
+
+  if (!pythonReady) {
+    for (const launcher of pythonLaunchers) {
+      try {
+        installOutput += await runAiderInstallerProcess(launcher.command, [
+          ...launcher.prefix, '-m', 'venv', environmentDirectory,
+        ])
+        await fs.access(environmentPython)
+        pythonReady = true
+        break
+      } catch (error) {
+        lastError = error
+        installOutput += error instanceof Error ? `${error.message}\n` : `${String(error)}\n`
+      }
+    }
+  }
+
+  if (!pythonReady) {
+    throw new Error(
+      `Could not create the managed Python environment. Verify Python 3 is installed. ${installOutput.slice(-4_000)}`,
+      { cause: lastError ?? undefined },
+    )
+  }
+
+  try {
+    installOutput += await runAiderInstallerProcess(environmentPython, [
+      '-m', 'pip', 'install', '--upgrade', 'pip',
+    ])
+    installOutput += await runAiderInstallerProcess(environmentPython, [
+      '-m', 'pip', 'install', '--upgrade', 'aider-chat',
+    ])
+    await fs.access(environmentAider)
+  } catch (error) {
+    throw new Error(
+      `Aider installation into the Obsidian Studio managed environment failed. ${error instanceof Error ? error.message : String(error)}\n${installOutput.slice(-4_000)}`,
+      { cause: error },
+    )
+  }
+
+  const versionOutput = await runAiderInstallerProcess(environmentAider, ['--version'])
+  return { installed: true, version: versionOutput.trim() || null, output: installOutput.slice(-12_000) }
+}
+
+async function runGit(args: string[], cwd: string): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const child = spawn('git', args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString() })
+    child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString() })
+    child.once('error', reject)
+    child.once('close', (code) => {
+      if (code === 0) resolve(stdout.trim())
+      else reject(new Error(stderr.trim() || `git ${args[0]} failed with exit code ${code}`))
+    })
+  })
+}
+
+async function createAiderTaskWorktree(id: string): Promise<{ worktreePath: string; branch: string }> {
+  if (!workspaceRoot) throw new Error('Open a workspace before starting an Aider task.')
+  const realRoot = await fs.realpath(workspaceRoot)
+  const repoRoot = await runGit(['rev-parse', '--show-toplevel'], realRoot)
+  if (!pathsReferToSameLocation(repoRoot, realRoot)) {
+    throw new Error('Select the Git repository root before starting an isolated Aider task.')
+  }
+  const branch = `obsidian-studio/task-${id}`
+  const taskDirectory = path.join(app.getPath('userData'), 'aider-tasks', id)
+  const worktreePath = path.join(taskDirectory, 'workspace')
+  await fs.mkdir(taskDirectory, { recursive: true })
+
+  // `git worktree add ... HEAD` requires at least one commit. Fresh repositories
+  // have an unborn HEAD, so use an independent task-local Git repository instead.
+  // This preserves isolation and lets Aider work before the user's first commit.
+  let hasCommit = true
+  try {
+    await runGit(['rev-parse', '--verify', 'HEAD'], realRoot)
+  } catch {
+    hasCommit = false
+  }
+
+  try {
+    if (hasCommit) {
+      await runGit(['worktree', 'add', '--detach', worktreePath, 'HEAD'], realRoot)
+      // Overlay a safe snapshot of the current checkout, including modified and
+      // untracked files, while deliberately excluding Git metadata and dependencies.
+      await copyWorkspaceSnapshot(realRoot, worktreePath)
+      await runGit(['switch', '-c', branch], worktreePath)
+    } else {
+      await fs.mkdir(worktreePath, { recursive: true })
+      await runGit(['init', '--initial-branch', branch, worktreePath], realRoot)
+      await copyWorkspaceSnapshot(realRoot, worktreePath)
+      // Seed only the isolated task repository so Aider can index the copied
+      // workspace files even when the source repository has no initial commit.
+      await runGit(['add', '-A'], worktreePath)
+      await runGit([
+        '-c', 'user.name=Obsidian Studio',
+        '-c', 'user.email=obsidian-studio@localhost',
+        'commit', '--allow-empty', '-m', 'Obsidian Studio task snapshot',
+      ], worktreePath)
+    }
+    return { worktreePath, branch }
+  } catch (error) {
+    if (hasCommit) {
+      try { await runGit(['worktree', 'remove', '--force', worktreePath], realRoot) } catch { /* best-effort cleanup */ }
+    } else {
+      try { await fs.rm(worktreePath, { recursive: true, force: true }) } catch { /* best-effort cleanup */ }
+    }
+    throw error
+  }
+}
+
+function finishAiderTask(task: ActiveAiderTask, exitCode: number | null, signal: NodeJS.Signals | null): void {
+  activeAiderTasks.delete(task.id)
+  sendToRenderer(task.sender, 'aider:complete', {
+    taskId: task.id,
+    success: exitCode === 0,
+    exitCode,
+    signal,
+    durationMs: Date.now() - task.startedAt,
+    output: task.output,
+    worktreePath: task.worktreePath,
+    branch: task.branch,
+  })
+}
+
+ipcMain.handle('aider:install', async (event) => {
+  assertAuthorizedAiderSender(event)
+  if ([...activeAiderTasks.values()].some((task) => task.sender.id === event.sender.id)) {
+    throw new Error('Stop the active Aider task before installing or updating Aider.')
+  }
+  return await installAiderManaged()
+})
+
+ipcMain.handle('aider:get-status', async (event) => {
+  assertAuthorizedAiderSender(event)
+  const ollama = await getOllamaStatus()
+  const active = [...activeAiderTasks.values()].map((task) => ({
+    taskId: task.id, branch: task.branch, worktreePath: task.worktreePath,
+    startedAt: task.startedAt,
+  }))
+  const executable = await findAiderExecutable()
+  const version = executable ? await new Promise<string | null>((resolve) => {
+    const child = spawn(executable, ['--version'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+    let output = ''
+    child.stdout?.on('data', (chunk: Buffer) => { output += chunk.toString() })
+    child.once('error', () => resolve(null))
+    child.once('close', (code) => resolve(code === 0 ? output.trim() : null))
+  }) : null
+  return { installed: Boolean(version), version, ollamaConnected: ollama.connected, model: AIDER_MODEL, activeTasks: active }
+})
+
+ipcMain.handle('aider:start-task', async (event, input: unknown) => {
+  assertAuthorizedAiderSender(event)
+  if (!input || typeof input !== 'object') throw new Error('Invalid Aider task input.')
+  const candidate = input as { taskId?: unknown; prompt?: unknown }
+  if (!isValidRequestId(candidate.taskId)) throw new Error('Invalid Aider task ID.')
+  if (typeof candidate.prompt !== 'string' || !candidate.prompt.trim() || candidate.prompt.length > AIDER_MAX_PROMPT_LENGTH) {
+    throw new Error('Aider task prompt must contain 1–20,000 characters.')
+  }
+  if ([...activeAiderTasks.values()].some((task) => task.sender.id === event.sender.id)) {
+    throw new Error('An Aider task is already running for this window.')
+  }
+  const ollama = await getOllamaStatus()
+  if (!ollama.connected) throw new Error('Ollama is not available. Start Ollama before running Aider.')
+  const executable = await findAiderExecutable()
+  if (!executable) throw new Error('Aider is not installed or is not available on PATH. Install Aider before starting a task.')
+  const { worktreePath, branch } = await createAiderTaskWorktree(candidate.taskId)
+
+  // Deterministically provide the root manifest when the task explicitly asks
+  // about package.json. Aider's repo map can identify a file without supplying
+  // its contents to the model, so read the task-worktree copy and attach it as
+  // read-only evidence in the one-shot message.
+  let taskPrompt = candidate.prompt.trim()
+  if (/\bpackage\.json\b/i.test(taskPrompt)) {
+    const packageJsonPath = path.join(worktreePath, 'package.json')
+    try {
+      const packageJson = await fs.readFile(packageJsonPath, 'utf8')
+      if (Buffer.byteLength(packageJson, 'utf8') > 48 * 1024) {
+        throw new Error('Root package.json exceeds the 48 KB Aider context limit.')
+      }
+      taskPrompt +=
+        '\n\n--- VERIFIED ROOT FILE: package.json (read-only; do not modify) ---\n' +
+        packageJson +
+        '\n--- END VERIFIED ROOT FILE ---\n' +
+        'Use the exact contents above as the source of truth. Report the name and scripts exactly. ' +
+        'Do not claim the file was unavailable or ask the user to upload it.'
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('48 KB')) throw error
+      throw new Error(
+        `Could not read root package.json from the isolated Aider workspace: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      )
+    }
+  }
+
+  const args = [
+    '--model', AIDER_MODEL,
+    '--no-auto-commits',
+    '--no-dirty-commits',
+    '--no-gitignore',
+    '--no-show-model-warnings',
+    '--no-show-release-notes',
+    '--no-check-update',
+    '--no-pretty',
+    '--no-fancy-input',
+    '--no-multiline',
+    '--yes-always',
+    '--read', 'package.json',
+    '--message', taskPrompt,
+  ]
+  let child: ChildProcess
+  try {
+    child = spawn(executable, args, {
+      cwd: worktreePath,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        OLLAMA_API_BASE: process.env.OLLAMA_API_BASE || 'http://127.0.0.1:11434',
+      },
+    })
+  } catch (error) {
+    throw new Error(`Could not launch Aider: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+  }
+  const task: ActiveAiderTask = {
+    id: candidate.taskId, sender: event.sender, process: child,
+    worktreePath, branch, output: '', stdout: '', stderr: '', startedAt: Date.now(),
+  }
+  activeAiderTasks.set(task.id, task)
+  child.stdout?.on('data', (chunk: Buffer) => appendAiderOutput(task, chunk, 'stdout'))
+  child.stderr?.on('data', (chunk: Buffer) => appendAiderOutput(task, chunk, 'stderr'))
+  child.once('error', (error) => {
+    sendToRenderer(task.sender, 'aider:error', { taskId: task.id, error: error.message })
+    finishAiderTask(task, null, null)
+  })
+  child.once('close', (code, signal) => {
+    void (async () => {
+      let changedFiles: string
+      try {
+        const status = await runGit(['status', '--short'], task.worktreePath)
+        changedFiles = status || 'No working-tree changes detected.'
+      } catch (error) {
+        changedFiles = error instanceof Error ? error.message : String(error)
+      }
+      appendAiderOutput(
+        task,
+        `\n\n[Aider task evidence]\nWorking directory: ${task.worktreePath}\nGit branch: ${task.branch}\nCaptured stdout: ${task.stdout.length} characters\nCaptured stderr: ${task.stderr.length} characters\nChanged files (git status --short):\n${changedFiles}\n`,
+        'system',
+      )
+      finishAiderTask(task, code, signal)
+    })()
+  })
+  return { taskId: task.id, branch, worktreePath, model: AIDER_MODEL }
+})
+
+ipcMain.handle('aider:cancel-task', async (event, taskId: unknown) => {
+  assertAuthorizedAiderSender(event)
+  if (!isValidRequestId(taskId)) throw new Error('Invalid Aider task ID.')
+  const task = activeAiderTasks.get(taskId)
+  if (!task || task.sender.id !== event.sender.id) return { cancelled: false }
+  task.process.kill()
+  return { cancelled: true }
+})
+
 // ChatGPT embedded browser controls
 ipcMain.handle('chatgpt:show', async (event, bounds: unknown) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) {
@@ -2811,17 +3371,16 @@ ipcMain.handle('test-runner:run', async (event, planId: unknown): Promise<Projec
 })
 
 
-
 const PROJECT_CONTEXT_MAX_QUERY_LENGTH = 4_000
 const PROJECT_CONTEXT_DEFAULT_MAX_FILES = 12
 const PROJECT_CONTEXT_DEFAULT_MAX_SYMBOLS = 30
 const PROJECT_CONTEXT_DEFAULT_MAX_MEMORIES = 10
-const PROJECT_CONTEXT_DEFAULT_EXCERPT_CHARACTERS = 20_000
-const PROJECT_CONTEXT_DEFAULT_TOTAL_CHARACTERS = 50_000
+const PROJECT_CONTEXT_DEFAULT_EXCERPT_CHARACTERS = 50_000
+const PROJECT_CONTEXT_DEFAULT_TOTAL_CHARACTERS = 75_000
 const PROJECT_CONTEXT_HARD_MAX_FILES = 30
 const PROJECT_CONTEXT_HARD_MAX_SYMBOLS = 100
 const PROJECT_CONTEXT_HARD_MAX_MEMORIES = 30
-const PROJECT_CONTEXT_HARD_MAX_EXCERPT_CHARACTERS = 20_000
+const PROJECT_CONTEXT_HARD_MAX_EXCERPT_CHARACTERS = 50_000
 const PROJECT_CONTEXT_HARD_MAX_TOTAL_CHARACTERS = 100_000
 const PROJECT_CONTEXT_SOURCE_FILE_MAX_BYTES = 256 * 1024
 const PROJECT_CONTEXT_MAX_DEPENDENCIES = 100
@@ -2844,24 +3403,6 @@ interface ScoredProjectContextMemory {
   reason: string
 }
 
-function getProjectContextTokens(query: string): string[] {
-  return [...new Set(
-    query.toLowerCase().match(/[a-z0-9_.$/-]{2,}/g) ?? [],
-  )].slice(0, 80)
-}
-
-function scoreProjectContextText(
-  value: string,
-  tokens: string[],
-): number {
-  const normalized = value.toLowerCase()
-  let score = 0
-  for (const token of tokens) {
-    if (!normalized.includes(token)) continue
-    score += normalized === token ? 8 : 3
-  }
-  return score
-}
 
 function validateProjectContextRequest(
   input: unknown,
@@ -2903,27 +3444,6 @@ function validateProjectContextRequest(
   }
 }
 
-function getProjectContextReason(score: number, label: string): string {
-  return score >= 8
-    ? `Strong match for task terms in ${label}.`
-    : `Related to task terms in ${label}.`
-}
-
-function getProjectContextFilePenalty(relativePath: string): number {
-  const normalized = relativePath.replace(/\\/g, '/').toLowerCase()
-  const fileName = normalized.split('/').pop() ?? normalized
-  const configurationNames = new Set([
-    '.gitignore', '.gitattributes', '.gitmodules', '.npmignore',
-    '.vscodeignore', 'package-lock.json', 'pnpm-lock.yaml',
-    'yarn.lock', 'bun.lockb', 'bun.lock', 'tsconfig.json',
-    'vite.config.ts', 'eslint.config.js', 'eslint.config.mjs',
-  ])
-  if (configurationNames.has(fileName)) return 7
-  if (fileName.endsWith('.lock') || fileName.endsWith('.map') ||
-      fileName.endsWith('.min.js') || fileName.endsWith('.min.css')) return 8
-  if (fileName.startsWith('.') && !['.env.example', '.env.sample'].includes(fileName)) return 4
-  return 0
-}
 
 function getProjectContextSymbolWeight(kind: ProjectSymbolKind): number {
   switch (kind) {
@@ -2944,300 +3464,6 @@ function getProjectContextSymbolWeight(kind: ProjectSymbolKind): number {
   }
 }
 
-interface ProjectExecutionCall {
-  name: string
-  line: number
-}
-
-interface ProjectExecutionFunction {
-  id: string
-  name: string
-  path: string
-  line: number
-  endLine: number
-  exported: boolean
-  bodyText: string
-  calls: ProjectExecutionCall[]
-}
-
-interface ProjectExecutionFlowResult {
-  functions: ProjectExecutionFunction[]
-  scoresByFunctionId: Map<string, number>
-  depthByFunctionId: Map<string, number>
-  pathsByFile: Map<string, number>
-}
-
-function splitProjectIdentifier(value: string): string[] {
-  return value
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((part) => part.length >= 2)
-}
-
-function getProjectExecutionFunctionName(node: ts.Node, sourceFile: ts.SourceFile): string | null {
-  if (ts.isFunctionDeclaration(node)) return node.name?.text ?? null
-  if (ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) {
-    return node.name.getText(sourceFile).replace(/^['"]|['"]$/g, '')
-  }
-  if (ts.isConstructorDeclaration(node)) return 'constructor'
-  if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && node.parent && ts.isVariableDeclaration(node.parent)) {
-    return getProjectSymbolName(node.parent.name)
-  }
-  if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
-    const parent = node.parent
-    if (ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression)) {
-      return `${parent.expression.name.text}@${sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1}`
-    }
-    return `callback@${sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1}`
-  }
-  return null
-}
-
-function getProjectExecutionCallName(expression: ts.Expression): string | null {
-  if (ts.isIdentifier(expression)) return expression.text
-  if (ts.isPropertyAccessExpression(expression)) return expression.name.text
-  if (ts.isElementAccessExpression(expression) && expression.argumentExpression && ts.isStringLiteral(expression.argumentExpression)) {
-    return expression.argumentExpression.text
-  }
-  return null
-}
-
-function collectProjectExecutionFunctions(
-  relativePath: string,
-  content: string,
-): ProjectExecutionFunction[] {
-  const extension = path.extname(relativePath).toLowerCase()
-  const scriptKind = extension === '.tsx'
-    ? ts.ScriptKind.TSX
-    : extension === '.jsx'
-      ? ts.ScriptKind.JSX
-      : ['.js', '.mjs', '.cjs'].includes(extension)
-        ? ts.ScriptKind.JS
-        : ts.ScriptKind.TS
-  const sourceFile = ts.createSourceFile(relativePath, content, ts.ScriptTarget.Latest, true, scriptKind)
-  const functions: ProjectExecutionFunction[] = []
-
-  const visit = (node: ts.Node): void => {
-    const isFunction = ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) ||
-      ts.isConstructorDeclaration(node) || ts.isGetAccessorDeclaration(node) ||
-      ts.isSetAccessorDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)
-    if (isFunction && (node as ts.FunctionLikeDeclaration).body) {
-      const functionNode = node as ts.FunctionLikeDeclaration
-      const name = getProjectExecutionFunctionName(node, sourceFile)
-      if (name) {
-        const calls: ProjectExecutionCall[] = []
-        const collectCalls = (child: ts.Node): void => {
-          if (child !== functionNode.body && (
-            ts.isFunctionDeclaration(child) || ts.isMethodDeclaration(child) ||
-            ts.isArrowFunction(child) || ts.isFunctionExpression(child)
-          )) return
-          if (ts.isCallExpression(child)) {
-            const callName = getProjectExecutionCallName(child.expression)
-            if (callName) {
-              calls.push({
-                name: callName,
-                line: sourceFile.getLineAndCharacterOfPosition(child.getStart(sourceFile)).line + 1,
-              })
-            }
-          }
-          ts.forEachChild(child, collectCalls)
-        }
-        collectCalls(functionNode.body!)
-        const start = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1
-        const end = sourceFile.getLineAndCharacterOfPosition(node.getEnd()).line + 1
-        functions.push({
-          id: `${relativePath}#${name}@${start}`,
-          name,
-          path: relativePath,
-          line: start,
-          endLine: end,
-          exported: hasExportModifier(node) || (ts.isVariableDeclaration(node.parent) && hasExportModifier(node.parent.parent.parent)),
-          bodyText: functionNode.body!.getText(sourceFile),
-          calls,
-        })
-      }
-    }
-    ts.forEachChild(node, visit)
-  }
-
-  visit(sourceFile)
-  return functions
-}
-
-async function buildProjectExecutionFlow(
-  inventory: ProjectIntelligenceScanResult,
-  symbolIndex: ProjectSymbolIndexResult,
-  dependencyGraph: ProjectDependencyGraphResult | null,
-  query: string,
-  tokens: string[],
-): Promise<ProjectExecutionFlowResult> {
-  const supportedExtensions = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'])
-  const candidates = inventory.files
-    .filter((file) => supportedExtensions.has(file.extension.toLowerCase()) && file.sizeBytes <= PROJECT_CONTEXT_SOURCE_FILE_MAX_BYTES)
-    .slice(0, 1_000)
-  const functions: ProjectExecutionFunction[] = []
-  let bytesRead = 0
-  const maxBytes = 8 * 1024 * 1024
-  const startedAt = Date.now()
-
-  for (const file of candidates) {
-    if (Date.now() - startedAt > 8_000 || bytesRead >= maxBytes) break
-    try {
-      const source = await readProjectContextSourceFile(inventory.workspaceRoot, file.path)
-      if (!source || bytesRead + source.sizeBytes > maxBytes) continue
-      bytesRead += source.sizeBytes
-      functions.push(...collectProjectExecutionFunctions(file.path, source.content))
-      if (functions.length >= 12_000) break
-    } catch {
-      // A source file that fails the existing safe-read checks is simply omitted.
-    }
-  }
-
-  const byName = new Map<string, ProjectExecutionFunction[]>()
-  for (const fn of functions) {
-    const name = fn.name.toLowerCase()
-    const named = byName.get(name) ?? []
-    named.push(fn)
-    byName.set(name, named)
-  }
-
-  const dependencyTargets = new Map<string, string[]>()
-  if (dependencyGraph) {
-    const nodes = new Map(dependencyGraph.nodes.map((node) => [node.id, node]))
-    for (const edge of dependencyGraph.edges) {
-      const sourcePath = nodes.get(edge.source)?.path
-      const targetPath = nodes.get(edge.target)?.path
-      if (!sourcePath || !targetPath) continue
-      const key = `${sourcePath}::${edge.moduleSpecifier}`
-      const values = dependencyTargets.get(key) ?? []
-      values.push(targetPath)
-      dependencyTargets.set(key, values)
-    }
-  }
-
-  const importsByFile = new Map<string, ProjectImportEntry[]>()
-  for (const entry of symbolIndex.imports) {
-    const values = importsByFile.get(entry.path) ?? []
-    values.push(entry)
-    importsByFile.set(entry.path, values)
-  }
-
-  const adjacency = new Map<string, Array<{ target: string; callLine: number }>>()
-  for (const caller of functions) {
-    const edges: Array<{ target: string; callLine: number }> = []
-    const imports = importsByFile.get(caller.path) ?? []
-    for (const call of caller.calls) {
-      const sameFile = (byName.get(call.name.toLowerCase()) ?? []).filter((candidate) => candidate.path === caller.path)
-      let targets = sameFile
-      if (targets.length === 0) {
-        const imported = imports.find((entry) => entry.names.some((item) => {
-          const pieces = item.split(/\s+as\s+/i)
-          return (pieces[1] ?? pieces[0]).replace(/^\*\s+as\s+/i, '') === call.name
-        }))
-        if (imported) {
-          const targetPaths = dependencyTargets.get(`${caller.path}::${imported.moduleSpecifier}`) ?? []
-          const originalName = imported.names.find((item) => {
-            const pieces = item.split(/\s+as\s+/i)
-            return (pieces[1] ?? pieces[0]).replace(/^\*\s+as\s+/i, '') === call.name
-          })?.split(/\s+as\s+/i)[0] ?? call.name
-          targets = (byName.get(originalName.toLowerCase()) ?? []).filter((candidate) =>
-            targetPaths.includes(candidate.path) && candidate.exported,
-          )
-        }
-      }
-      if (targets.length === 1) edges.push({ target: targets[0].id, callLine: call.line })
-    }
-    adjacency.set(caller.id, edges)
-  }
-
-  // Webview-to-extension messages cross an event boundary rather than a direct
-  // function call. Link matching command names conservatively when both sides
-  // are visible in source: postMessage sender and switch/case receiver.
-  const messageSenders = functions.filter((fn) => /postMessage/i.test(fn.bodyText))
-  const messageReceivers = functions.filter((fn) =>
-    /case\s*['"](?:[A-Za-z]+Message|[A-Za-z]+Request)['"]|(?:\.command|\[['"]command['"]\])\s*={2,3}\s*['"](?:[A-Za-z]+Message|[A-Za-z]+Request)['"]/.test(fn.bodyText),
-  )
-  for (const sender of messageSenders) {
-    const commands = [...sender.bodyText.matchAll(/command\s*:\s*['"]([^'"]+)['"]/g)].map((match) => match[1])
-    if (commands.length === 0) continue
-    for (const receiver of messageReceivers) {
-      if (sender.id === receiver.id) continue
-      if (!commands.some((command) => receiver.bodyText.includes(`'${command}'`) || receiver.bodyText.includes(`"${command}"`))) continue
-      // Preserve the real sender -> receiver direction, and add a reverse
-      // retrieval edge so a query seeded by the receiver can recover the
-      // originating webview function as part of the same message flow.
-      const senderEdges = adjacency.get(sender.id) ?? []
-      if (!senderEdges.some((edge) => edge.target === receiver.id)) {
-        senderEdges.push({ target: receiver.id, callLine: sender.line })
-      }
-      adjacency.set(sender.id, senderEdges)
-
-      const receiverEdges = adjacency.get(receiver.id) ?? []
-      if (!receiverEdges.some((edge) => edge.target === sender.id)) {
-        receiverEdges.push({ target: sender.id, callLine: sender.line })
-      }
-      adjacency.set(receiver.id, receiverEdges)
-    }
-  }
-
-  const queryWords = new Set(tokens.flatMap(splitProjectIdentifier))
-  const flowIntent = /\b(prompt|message|chat|request|response|stream|send|receive|return|call|flow|trace|data)\b/i.test(query)
-  const scoresByFunctionId = new Map<string, number>()
-  const depthByFunctionId = new Map<string, number>()
-  const queue: Array<{ id: string; depth: number }> = []
-
-  for (const fn of functions) {
-    const nameWords = splitProjectIdentifier(fn.name)
-    const bodyWords = splitProjectIdentifier(fn.bodyText.slice(0, 20_000))
-    const nameMatches = nameWords.filter((word) => queryWords.has(word)).length
-    const bodyMatches = [...new Set(bodyWords)].filter((word) => queryWords.has(word)).length
-    const semanticNameBoost = flowIntent && /^(handle|send|receive|stream|chat|message|prompt|request|response|on|process|dispatch)/i.test(fn.name) ? 2 : 0
-    const flowMarkerBoost = flowIntent && /onDidReceiveMessage|handleWebviewMessage|streamOllamaChat|sendMessage|postMessage/i.test(`${fn.name} ${fn.bodyText.slice(0, 8_000)}`) ? 8 : 0
-    const score = nameMatches * 5 + Math.min(bodyMatches, 12) + semanticNameBoost + flowMarkerBoost
-
-    // Seed execution paths only from meaningful function-name matches or
-    // explicit message/streaming flow markers. Body-text overlap remains
-    // supporting evidence for ranking, but cannot independently promote a
-    // function into the execution graph.
-    const isStrongNameMatch = nameMatches >= 2
-    const isSemanticNameMatch = nameMatches >= 1 && semanticNameBoost > 0
-    const hasExplicitFlowMarker = flowMarkerBoost > 0
-
-    if (isStrongNameMatch || isSemanticNameMatch || hasExplicitFlowMarker) {
-      scoresByFunctionId.set(fn.id, score)
-      depthByFunctionId.set(fn.id, 0)
-      queue.push({ id: fn.id, depth: 0 })
-    }
-  }
-
-  const functionById = new Map(functions.map((fn) => [fn.id, fn]))
-  let visitedEdges = 0
-  while (queue.length && visitedEdges < 5_000) {
-    const current = queue.shift()!
-    if (current.depth >= 5) continue
-    for (const edge of adjacency.get(current.id) ?? []) {
-      visitedEdges += 1
-      const nextDepth = current.depth + 1
-      const nextScore = Math.max(1, (scoresByFunctionId.get(current.id) ?? 0) - nextDepth * 2 + 5)
-      const previousDepth = depthByFunctionId.get(edge.target)
-      if (previousDepth !== undefined && previousDepth <= nextDepth) continue
-      depthByFunctionId.set(edge.target, nextDepth)
-      scoresByFunctionId.set(edge.target, Math.max(scoresByFunctionId.get(edge.target) ?? 0, nextScore))
-      queue.push({ id: edge.target, depth: nextDepth })
-    }
-  }
-
-  const pathsByFile = new Map<string, number>()
-  for (const [id, score] of scoresByFunctionId) {
-    const fn = functionById.get(id)
-    if (!fn) continue
-    pathsByFile.set(fn.path, Math.max(pathsByFile.get(fn.path) ?? 0, score))
-  }
-
-  return { functions, scoresByFunctionId, depthByFunctionId, pathsByFile }
-}
 
 async function readProjectContextSourceFile(
   realRoot: string,
@@ -3288,17 +3514,13 @@ function extractProjectContextExcerpt(
   maxCharacters: number,
   symbolLines: number[],
   preferredFunctionRanges: Array<{ startLine: number; endLine: number; score: number; depth: number }> = [],
+  preferredFunctionName = '',
 ): ProjectContextSourceExcerpt | null {
   const lines = content.split(/\r?\n/)
   if (lines.length === 0 || maxCharacters <= 0) return null
 
-  // Prefer a function already identified by execution-flow analysis over an
-  // incidental keyword match elsewhere in the same file.
   const preferredRange = [...preferredFunctionRanges]
     .filter((range) => range.startLine >= 1 && range.endLine >= range.startLine && range.startLine <= lines.length)
-    // Prefer the closest functions in the resolved execution flow before
-    // considering raw relevance scores. A downstream helper such as model
-    // discovery must not outrank the message receiver or streaming handler.
     .sort((a, b) => a.depth - b.depth || b.score - a.score || a.startLine - b.startLine)[0]
 
   if (preferredRange) {
@@ -3306,7 +3528,6 @@ function extractProjectContextExcerpt(
     const rangeEnd = Math.min(lines.length, preferredRange.endLine)
     const functionLines = lines.slice(rangeStart, rangeEnd)
     const functionText = functionLines.join('\n')
-
     if (functionText.length <= maxCharacters) {
       return {
         path: relativePath,
@@ -3317,23 +3538,150 @@ function extractProjectContextExcerpt(
       }
     }
 
-    // If the function is too large, retain its declaration and the earliest
-    // body lines rather than switching to an unrelated keyword hit.
-    let excerpt = ''
-    let end = rangeStart
-    while (end < rangeEnd) {
-      const next = excerpt ? `${excerpt}\n${lines[end]}` : lines[end]
-      if (next.length > maxCharacters) break
-      excerpt = next
-      end += 1
+    // Long execution-flow functions are represented by their declaration plus
+    // stage-specific internal windows. This avoids spending the entire budget
+    // on the function prefix and losing the actual request/reader/handler logic.
+    const name = preferredFunctionName.toLowerCase()
+    const stagePatterns: RegExp[] = []
+    if (/getworkspaceinventory/.test(name)) {
+      stagePatterns.push(/findfiles|workspace\.findfiles|glob\s*\(/i, /readfile|stat\s*\(|getworkspacefolder/i, /inventory\.push|files\.push|return\s+inventory/i)
+    } else if (/buildprojectcontext/.test(name)) {
+      stagePatterns.push(/rankprojectfile|\.sort\s*\(/i, /readfile|content\s*=|filecontent/i, /maxcontext|maxcharacters|budget|selectedfiles|context\.push|return\s+context/i)
+    } else if (/rankprojectfile/.test(name)) {
+      stagePatterns.push(/function\s+rankprojectfile|=>|return\s+/i, /score|priority|weight|tokens|path/i)
+    } else if (/request-segment/.test(name)) {
+      stagePatterns.push(/systemprompt|messages\s*[:=]|prompt\s*[:=]/i, /fetch\s*\(/i, /response\.ok|response\.status|throw\s+new\s+error/i)
+    } else if (/stream-segment/.test(name)) {
+      stagePatterns.push(/getreader\s*\(/i, /reader\.read\s*\(/i, /decoder\.decode|streamtoken/i, /streamend|streamerror|done\s*\)/i)
+    } else if (/handlemessage::focused-branch|handlemessage/.test(name)) {
+      stagePatterns.push(/streamstart/i, /streamtoken/i, /streamend/i, /streamerror/i)
+    } else if (/handle.*webview.*focused-branch|focused-branch/.test(name)) {
+      stagePatterns.push(/case\s+['"]sendmessage['"]/i, /break\s*;|return\s*;/i)
     }
-    if (excerpt.trim()) {
+
+    const windowRanges: Array<{ start: number; end: number; priority: number }> = []
+    const addAnchorWindows = (
+      pattern: RegExp,
+      priority: number,
+      before: number,
+      after: number,
+      includeCaseBody = false,
+    ) => {
+      const matches = functionLines
+        .map((line, index) => ({ line, index }))
+        .filter(({ line }) => pattern.test(line))
+      for (const match of matches) {
+        let start = Math.max(rangeStart, rangeStart + match.index - before)
+        let end = Math.min(rangeEnd, rangeStart + match.index + after + 1)
+
+        // Switch-based sender/listener stages must include the complete case
+        // body, not merely a few lines after the case label. Stop at the case's
+        // break/return or immediately before the next case/default label.
+        if (includeCaseBody) {
+          if (/^\s*(?:case\s+.+|default)\s*:/.test(functionLines[match.index])) {
+            start = rangeStart + match.index
+          } else {
+            for (let index = match.index - 1; index >= 0; index -= 1) {
+              if (/^\s*(?:case\s+.+|default)\s*:/.test(functionLines[index])) {
+                start = rangeStart + index
+                break
+              }
+            }
+          }
+          for (let index = match.index + 1; index < functionLines.length; index += 1) {
+            const line = functionLines[index]
+            if (/^\s*(?:case\s+.+|default)\s*:/.test(line)) {
+              end = rangeStart + index
+              break
+            }
+            if (/^\s*(?:break|return)\s*;/.test(line)) {
+              end = rangeStart + index + 1
+              break
+            }
+            end = Math.min(rangeEnd, rangeStart + index + 1)
+          }
+        }
+
+        windowRanges.push({ start, end, priority })
+      }
+    }
+
+    // Keep the declaration as an entry point, then select all meaningful
+    // anchors within the function. Multiple matches matter for switch cases
+    // and for functions whose processing is distributed across several blocks.
+    windowRanges.push({ start: rangeStart, end: Math.min(rangeEnd, rangeStart + 5), priority: 0 })
+    if (/handlemessage::focused-branch|handlemessage/.test(name)) {
+      addAnchorWindows(/case\s+['"]streamstart['"]/i, 1, 1, 3, true)
+      addAnchorWindows(/case\s+['"]streamtoken['"]/i, 2, 1, 3, true)
+      addAnchorWindows(/case\s+['"]streamend['"]/i, 3, 1, 3, true)
+      addAnchorWindows(/case\s+['"]streamerror['"]/i, 4, 1, 3, true)
+    } else if (/handle.*webview.*focused-branch|focused-branch/.test(name)) {
+      addAnchorWindows(/case\s+['"]sendmessage['"]/i, 1, 1, 4, true)
+    } else if (/getworkspaceinventory/.test(name)) {
+      addAnchorWindows(/findfiles|workspace\.findfiles|glob\s*\(/i, 1, 3, 10)
+      addAnchorWindows(/readfile|stat\s*\(|getworkspacefolder/i, 2, 3, 9)
+      addAnchorWindows(/inventory\.push|files\.push|return\s+inventory/i, 3, 3, 10)
+    } else if (/buildprojectcontext/.test(name)) {
+      addAnchorWindows(/rankprojectfile|\.sort\s*\(/i, 1, 3, 8)
+      addAnchorWindows(/readworkspace(text)?file|content\s*=|filecontent/i, 2, 3, 10)
+      addAnchorWindows(/maxcontext|maxcharacters|budget|selectedfiles|context\.push|return\s+context/i, 3, 3, 10)
+    } else if (/rankprojectfile/.test(name)) {
+      addAnchorWindows(/function\s+rankprojectfile|=>|return\s+/i, 1, 2, 8)
+      addAnchorWindows(/score|priority|weight|tokens|path/i, 2, 2, 8)
+    } else if (/request-segment/.test(name)) {
+      addAnchorWindows(/systemprompt|messages\s*[:=]|prompt\s*[:=]/i, 1, 3, 8)
+      addAnchorWindows(/fetch\s*\(/i, 2, 3, 12)
+      addAnchorWindows(/response\.ok|response\.status|throw\s+new\s+error/i, 3, 3, 8)
+    } else if (/stream-segment/.test(name)) {
+      addAnchorWindows(/getreader\s*\(/i, 1, 3, 8)
+      addAnchorWindows(/reader\.read\s*\(/i, 2, 3, 12)
+      addAnchorWindows(/decoder\.decode|streamtoken/i, 3, 3, 10)
+      addAnchorWindows(/streamend|streamerror|done\s*\)/i, 4, 3, 10)
+    }
+    // Merge overlapping/adjacent windows, retaining their earliest priority.
+    const sortedWindows = windowRanges.sort((a, b) => a.start - b.start || a.priority - b.priority)
+    const mergedWindows: Array<{ start: number; end: number; priority: number }> = []
+    for (const window of sortedWindows) {
+      const previous = mergedWindows[mergedWindows.length - 1]
+      if (previous && window.start <= previous.end + 1) {
+        previous.end = Math.max(previous.end, window.end)
+        previous.priority = Math.min(previous.priority, window.priority)
+      } else {
+        mergedWindows.push({ ...window })
+      }
+    }
+
+    const prioritizedWindows = [...mergedWindows].sort((a, b) => a.priority - b.priority || a.start - b.start)
+    const selectedLines = new Map<number, string>()
+    let usedCharacters = 0
+    for (const window of prioritizedWindows) {
+      for (let lineIndex = window.start; lineIndex < window.end; lineIndex += 1) {
+        if (selectedLines.has(lineIndex)) continue
+        const line = lines[lineIndex]
+        const cost = line.length + (selectedLines.size > 0 ? 1 : 0)
+        if (usedCharacters + cost > maxCharacters) continue
+        selectedLines.set(lineIndex, line)
+        usedCharacters += cost
+      }
+    }
+
+    if (selectedLines.size > 0) {
+      const orderedLines = [...selectedLines.entries()].sort((a, b) => a[0] - b[0])
+      const firstLine = orderedLines[0][0]
+      const lastLine = orderedLines[orderedLines.length - 1][0]
+      let previousLine = -2
+      const excerptParts: string[] = []
+      for (const [lineIndex, line] of orderedLines) {
+        if (lineIndex > previousLine + 1) excerptParts.push('…')
+        excerptParts.push(line)
+        previousLine = lineIndex
+      }
       return {
         path: relativePath,
-        startLine: rangeStart + 1,
-        endLine: end,
-        content: excerpt,
-        reason: 'Contains the beginning of a relevant function on the statically resolved execution path; excerpt limited by the context budget.',
+        startLine: firstLine + 1,
+        endLine: lastLine + 1,
+        content: excerptParts.join('\n'),
+        reason: 'Contains stage-specific execution-flow sections selected from within the relevant function; omitted gaps are marked with an ellipsis.',
       }
     }
   }
@@ -3345,20 +3693,16 @@ function extractProjectContextExcerpt(
     ) ? 16 : 0
     return { index, score: lineScore + symbolBoost }
   })
-  let best = lineScores.reduce((bestLine, current) =>
-    current.score > bestLine.score ? current : bestLine,
-  )
+  let best = lineScores.reduce((bestLine, current) => current.score > bestLine.score ? current : bestLine)
   if (best.score <= 0) best = { index: 0, score: 0 }
 
   const contextRadius = 12
   let start = Math.max(0, best.index - contextRadius)
   let end = Math.min(lines.length, best.index + contextRadius + 1)
   let excerpt = lines.slice(start, end).join('\n')
-
   if (excerpt.length > maxCharacters) {
-    const centerLine = best.index
-    start = centerLine
-    end = centerLine + 1
+    start = best.index
+    end = start + 1
     excerpt = lines.slice(start, end).join('\n')
     while (end < lines.length && excerpt.length + lines[end].length + 1 <= maxCharacters) {
       excerpt += `\n${lines[end]}`
@@ -3366,7 +3710,6 @@ function extractProjectContextExcerpt(
     }
     if (excerpt.length > maxCharacters) excerpt = excerpt.slice(0, maxCharacters)
   }
-
   if (!excerpt.trim()) return null
   return {
     path: relativePath,
@@ -3379,6 +3722,304 @@ function extractProjectContextExcerpt(
   }
 }
 
+async function buildProjectWorkspaceOverview(
+  realRoot: string,
+  inventory: ProjectIntelligenceScanResult,
+): Promise<ProjectContextWorkspaceOverview> {
+  const paths = inventory.files.map((file) => file.path.replace(/\\/g, '/'))
+  const rootFiles = paths
+    .filter((filePath) => !filePath.includes('/'))
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, 40)
+  const topLevelDirectories = [...new Set(
+    paths.filter((filePath) => filePath.includes('/')).map((filePath) => filePath.split('/')[0]),
+  )].sort((a, b) => a.localeCompare(b)).slice(0, 40)
+
+  const manifestNames = new Set([
+    'package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod', 'pom.xml',
+    'build.gradle', 'build.gradle.kts', 'composer.json', 'mix.exs',
+  ])
+  const manifestPaths = paths
+    .filter((filePath) => manifestNames.has(path.posix.basename(filePath).toLowerCase()))
+    .sort((a, b) => {
+      const depthA = a.split('/').length
+      const depthB = b.split('/').length
+      return depthA - depthB || a.localeCompare(b)
+    })
+    .slice(0, 6)
+
+  const manifests: ProjectContextWorkspaceOverview['manifests'] = []
+  for (const manifestPath of manifestPaths) {
+    try {
+      const source = await readProjectContextSourceFile(realRoot, manifestPath)
+      if (!source) continue
+      if (path.posix.basename(manifestPath).toLowerCase() === 'package.json') {
+        const parsed = JSON.parse(source.content) as Record<string, unknown>
+        const rawScripts = parsed.scripts && typeof parsed.scripts === 'object'
+          ? parsed.scripts as Record<string, unknown>
+          : {}
+        const scripts: Record<string, string> = {}
+        for (const key of ['dev', 'start', 'build', 'test', 'lint', 'typecheck']) {
+          if (typeof rawScripts[key] === 'string') scripts[key] = (rawScripts[key] as string).slice(0, 240)
+        }
+        manifests.push({
+          path: manifestPath,
+          name: typeof parsed.name === 'string' ? parsed.name : null,
+          description: typeof parsed.description === 'string' ? parsed.description.slice(0, 400) : null,
+          main: typeof parsed.main === 'string' ? parsed.main : null,
+          packageManager: typeof parsed.packageManager === 'string' ? parsed.packageManager : null,
+          scripts,
+        })
+      } else {
+        manifests.push({
+          path: manifestPath,
+          name: null,
+          description: null,
+          main: null,
+          packageManager: null,
+          scripts: {},
+        })
+      }
+    } catch (error) {
+      console.warn(`[WorkspaceOverview] Could not parse manifest ${manifestPath}:`, error)
+    }
+  }
+
+  const readmePaths = paths
+    .filter((filePath) => /^readme(?:\.[^/]*)?$/i.test(path.posix.basename(filePath)))
+    .sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))
+    .slice(0, 2)
+  const readmes: ProjectContextWorkspaceOverview['readmes'] = []
+  for (const readmePath of readmePaths) {
+    try {
+      const source = await readProjectContextSourceFile(realRoot, readmePath)
+      if (!source) continue
+      readmes.push({ path: readmePath, excerpt: source.content.slice(0, 1800) })
+    } catch (error) {
+      console.warn(`[WorkspaceOverview] Could not read ${readmePath}:`, error)
+    }
+  }
+
+  const entryPointPatterns: Array<{ pattern: RegExp; reason: string }> = [
+    { pattern: /(?:^|\/)(?:src\/)?(?:main|index)\.(?:[cm]?[jt]sx?|py)$/i, reason: 'Conventional root, nested package, or src application entry point.' },
+    { pattern: /(?:^|\/)(?:src\/)?(?:app|server|manage)\.(?:[cm]?[jt]sx?|py)$/i, reason: 'Conventional application/server entry point.' },
+    { pattern: /(?:^|\/)App\.(?:tsx|jsx)$/i, reason: 'Conventional React application component.' },
+    { pattern: /(?:^|\/)(?:app\/)?page\.(?:tsx|jsx|ts|js)$/i, reason: 'Conventional app-router page entry point.' },
+    { pattern: /(?:^|\/)electron\/(?:main|preload)\.(?:[cm]?[jt]s|cts)$/i, reason: 'Conventional Electron process entry point.' },
+    { pattern: /(?:^|\/)cmd\/[^/]+\/main\.go$/i, reason: 'Conventional Go command entry point.' },
+  ]
+  const conventionalEntryPoints = paths
+    .map((filePath) => {
+      const match = entryPointPatterns.find(({ pattern }) => pattern.test(filePath))
+      return match ? { path: filePath, reason: match.reason } : null
+    })
+    .filter((value): value is { path: string; reason: string } => value !== null)
+  const manifestEntryPoints = manifests
+    .filter((manifest) => Boolean(manifest.main))
+    .map((manifest) => ({
+      path: manifest.main!,
+      reason: `Declared by ${manifest.path} as its main entry point.`,
+    }))
+  const entryPointCandidates = [...manifestEntryPoints, ...conventionalEntryPoints]
+    .filter((candidate, index, all) => all.findIndex((entry) => entry.path === candidate.path) === index)
+    .slice(0, 12)
+
+  // Capability discovery is evidence-based: inventory definition files and read
+  // bounded excerpts from those files. A matching directory name alone is never
+  // treated as proof that a skill, agent, tool, or MCP server exists.
+  const capabilityFiles = paths
+    .filter((filePath) =>
+      /(?:^|\/)(?:skills?|agents?|tools?|mcp)(?:\/|$)/i.test(filePath) ||
+      /^(?:AGENTS|SKILL|TOOLS|MCP)(?:\.[^/]*)?$/i.test(path.posix.basename(filePath)) ||
+      /(?:^|\/)\.cursor\/rules\/[^/]+\.mdc$/i.test(filePath) ||
+      /(?:^|\/)\.github\/instructions\/[^/]+\.md$/i.test(filePath),
+    )
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, 40)
+
+  const capabilityDefinitionPaths = paths
+    .filter((filePath) => {
+      const normalized = filePath.toLowerCase()
+      const basename = path.posix.basename(normalized)
+      const extension = path.posix.extname(normalized)
+      const segments = normalized.split('/')
+      const inAgentDirectory = segments.includes('agents') ||
+        normalized.includes('/.claude/agents/') ||
+        normalized.includes('/.codex/agents/')
+      const inToolDirectory = segments.includes('tools')
+      return basename === 'skill.md' || basename === 'agents.md' ||
+        (inAgentDirectory && ['.md', '.mdx', '.yaml', '.yml', '.json'].includes(extension)) ||
+        (inToolDirectory && ['.md', '.mdx', '.yaml', '.yml', '.json'].includes(extension)) ||
+        /(?:^|\/)\.cursor\/rules\/[^/]+\.mdc$/i.test(filePath) ||
+        /(?:^|\/)\.github\/instructions\/[^/]+\.md$/i.test(filePath)
+    })
+    .sort((a, b) => {
+      const score = (value: string) => {
+        const lower = value.toLowerCase()
+        if (path.posix.basename(lower) === 'skill.md') return 0
+        if (path.posix.basename(lower) === 'agents.md') return 1
+        if (lower.includes('/agents/')) return 2
+        if (lower.includes('/tools/')) return 3
+        return 4
+      }
+      return score(a) - score(b) || a.localeCompare(b)
+    })
+    .slice(0, 16)
+
+  const capabilityDefinitions: ProjectContextWorkspaceOverview['capabilityDefinitions'] = []
+  for (const definitionPath of capabilityDefinitionPaths) {
+    try {
+      const source = await readProjectContextSourceFile(realRoot, definitionPath)
+      if (!source) continue
+      const basename = path.posix.basename(definitionPath).toLowerCase()
+      const normalized = definitionPath.toLowerCase()
+      const kind: ProjectContextWorkspaceOverview['capabilityDefinitions'][number]['kind'] =
+        basename === 'skill.md' ? 'skill' :
+        (normalized.includes('/agents/') || normalized.includes('/.claude/agents/') || normalized.includes('/.codex/agents/')) ? 'agent' :
+        normalized.includes('/tools/') ? 'tool' : 'instruction'
+      const frontmatter = source.content.match(/^---\s*\n([\s\S]*?)\n---/)
+      const frontmatterText = frontmatter?.[1] ?? ''
+      const descriptionMatch = frontmatterText.match(/^description\s*:\s*["']?(.+?)["']?\s*$/mi)
+      const nameMatch = frontmatterText.match(/^name\s*:\s*["']?(.+?)["']?\s*$/mi)
+      const headingMatch = source.content.match(/^#\s+(.+)$/m)
+      const name = (nameMatch?.[1] ?? headingMatch?.[1] ?? path.posix.basename(definitionPath, path.posix.extname(definitionPath))).trim().slice(0, 120)
+      const description = (descriptionMatch?.[1] ?? '').trim().slice(0, 300) || null
+      capabilityDefinitions.push({
+        kind,
+        name,
+        path: definitionPath,
+        description,
+        evidence: source.content.slice(0, 600),
+      })
+    } catch (error) {
+      console.warn(`[WorkspaceOverview] Could not read capability definition ${definitionPath}:`, error)
+    }
+  }
+
+  // Read MCP configuration structurally, but never forward environment values,
+  // arguments, URLs, tokens, or other potentially secret configuration fields.
+  const mcpConfigPaths = paths
+    .filter((filePath) => /(?:^|\/)(?:\.mcp|mcp(?:\.config)?|claude_desktop_config)\.json$/i.test(filePath))
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, 8)
+  const mcpServers: ProjectContextWorkspaceOverview['mcpServers'] = []
+  for (const configPath of mcpConfigPaths) {
+    try {
+      const source = await readProjectContextSourceFile(realRoot, configPath)
+      if (!source) continue
+      const parsed = JSON.parse(source.content) as Record<string, unknown>
+      const serverMap = (parsed.mcpServers ?? parsed.servers) as Record<string, unknown> | undefined
+      if (!serverMap || typeof serverMap !== 'object' || Array.isArray(serverMap)) continue
+      for (const [serverName, rawConfig] of Object.entries(serverMap).slice(0, 20)) {
+        if (mcpServers.length >= 40) break
+        if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) continue
+        const config = rawConfig as Record<string, unknown>
+        const rawCommand = typeof config.command === 'string' ? config.command : null
+        const command = rawCommand ? path.basename(rawCommand) : null
+        const transport = typeof config.type === 'string'
+          ? config.type.slice(0, 40)
+          : typeof config.transport === 'string'
+            ? config.transport.slice(0, 40)
+            : rawCommand ? 'stdio' : 'configured'
+        mcpServers.push({ name: serverName.slice(0, 120), configPath, transport, command })
+      }
+    } catch (error) {
+      console.warn(`[WorkspaceOverview] Could not parse MCP configuration ${configPath}:`, error)
+    }
+  }
+
+  const capabilityGuidePaths = paths
+    .filter((filePath) => /^(?:AGENTS|SKILL|TOOLS)(?:\.md|\.mdx)$/i.test(path.posix.basename(filePath)))
+    .sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))
+    .slice(0, 4)
+  const capabilityGuides: ProjectContextWorkspaceOverview['capabilityGuides'] = []
+  for (const guidePath of capabilityGuidePaths) {
+    try {
+      const source = await readProjectContextSourceFile(realRoot, guidePath)
+      if (source) capabilityGuides.push({ path: guidePath, excerpt: source.content.slice(0, 700) })
+    } catch (error) {
+      console.warn(`[WorkspaceOverview] Could not read capability guide ${guidePath}:`, error)
+    }
+  }
+
+  const rootManifest = manifests.find((manifest) => manifest.path === 'package.json')
+  const projectName = rootManifest?.name ?? manifests.find((manifest) => manifest.name)?.name ?? null
+  const projectDescription = rootManifest?.description ?? manifests.find((manifest) => manifest.description)?.description ?? null
+
+  return {
+    projectName,
+    projectDescription,
+    rootFiles,
+    topLevelDirectories,
+    manifests,
+    readmes,
+    entryPointCandidates,
+    capabilityFiles,
+    capabilityGuides,
+    capabilityDefinitions,
+    mcpServers,
+    scannedFileCount: inventory.summary.filesScanned,
+    scanComplete: inventory.complete,
+  }
+}
+
+
+function isDirectoryStructureQuery(query: string): boolean {
+  return /\b(directory|directories|folder|folders|file tree|directory tree|folder structure|project structure)\b/i.test(query) &&
+    /\b(show|list|display|print|complete|full|entire|structure|tree|nested|recursive|all)\b/i.test(query)
+}
+
+function formatWorkspaceDirectoryTree(inventory: ProjectIntelligenceScanResult, maxCharacters = 3_500): { tree: string; omittedEntries: number } {
+  type TreeNode = { name: string; directory: boolean; children: Map<string, TreeNode> }
+  const root: TreeNode = { name: '', directory: true, children: new Map() }
+  const entries = [
+    ...inventory.directories.map((value) => ({ path: value, directory: true })),
+    ...inventory.files.map((file) => ({ path: file.path, directory: false })),
+  ].sort((a, b) => a.path.localeCompare(b.path) || Number(b.directory) - Number(a.directory))
+
+  for (const entry of entries) {
+    const segments = entry.path.replace(/\\/g, '/').split('/').filter(Boolean)
+    let parent = root
+    for (let index = 0; index < segments.length; index += 1) {
+      const name = segments[index]
+      const isDirectory = index < segments.length - 1 || entry.directory
+      let child = parent.children.get(name)
+      if (!child) {
+        child = { name, directory: isDirectory, children: new Map() }
+        parent.children.set(name, child)
+      } else if (isDirectory) {
+        child.directory = true
+      }
+      parent = child
+    }
+  }
+
+  const lines: string[] = ['.']
+  let omittedEntries = 0
+  const render = (node: TreeNode, prefix: string): void => {
+    const children = [...node.children.values()].sort((a, b) =>
+      Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name),
+    )
+    children.forEach((child, index) => {
+      const isLast = index === children.length - 1
+      const line = `${prefix}${isLast ? '└── ' : '├── '}${child.name}${child.directory ? '/' : ''}`
+      if (lines.join('\n').length + line.length + 1 > maxCharacters) {
+        omittedEntries += 1 + countTreeEntries(child)
+        return
+      }
+      lines.push(line)
+      if (child.directory) render(child, `${prefix}${isLast ? '    ' : '│   '}`)
+    })
+  }
+  const countTreeEntries = (node: TreeNode): number =>
+    [...node.children.values()].reduce((sum, child) => sum + 1 + countTreeEntries(child), 0)
+
+  render(root, '')
+  if (omittedEntries > 0) lines.push(`… ${omittedEntries} additional entries omitted because the directory inventory exceeded ${maxCharacters.toLocaleString()} characters.`)
+  if (!inventory.complete) lines.push('WARNING: workspace scan reached a safety limit; this directory inventory may be incomplete.')
+  return { tree: lines.join('\n'), omittedEntries }
+}
+
 async function retrieveProjectContext(
   request: ProjectContextRetrievalRequest,
 ): Promise<ProjectContextPackage> {
@@ -3388,28 +4029,157 @@ async function retrieveProjectContext(
   }
 
   const query = request.query.trim()
+  const directoryStructureQuery = isDirectoryStructureQuery(query)
   const tokens = getProjectContextTokens(query)
-  if (tokens.length === 0) {
+
+  // The small model may suggest extra retrieval terms, but deterministic
+  // indexing, scoring, call-graph tracing, and source extraction remain authoritative.
+  const contextPlan = await generateContextPlan(query)
+  const plannedTokens = contextPlan
+    ? [...contextPlan.searchTerms, ...contextPlan.identifiers]
+    : []
+  const mergedTokens = [...new Set([...tokens, ...plannedTokens])]
+    .filter((token) => token.length >= 2)
+    .slice(0, 100)
+
+  if (contextPlan) {
+    console.info(
+      `[ContextPlanner] Applied ${plannedTokens.length} planner terms in ${contextPlan.durationMs}ms.`,
+    )
+  }
+
+  if (mergedTokens.length === 0) {
     throw new Error('The task description needs at least one searchable word or identifier.')
   }
+
+  let retrievalTokens = mergedTokens
+
+  // Temporary diagnostics: show how planner expansion changes the retrieval query.
+  // These logs intentionally exclude source contents and full prompt text.
+  console.info('[ContextRetrieval] Token diagnostics:', {
+    originalQueryTokens: tokens,
+    plannerSearchTerms: contextPlan?.searchTerms ?? [],
+    plannerIdentifiers: contextPlan?.identifiers ?? [],
+    mergedRetrievalTokens: retrievalTokens,
+  })
 
   const maxFiles = request.maxFiles ?? PROJECT_CONTEXT_DEFAULT_MAX_FILES
   const maxSymbols = request.maxSymbols ?? PROJECT_CONTEXT_DEFAULT_MAX_SYMBOLS
   const maxMemories = request.maxMemories ?? PROJECT_CONTEXT_DEFAULT_MAX_MEMORIES
-  const maxExcerptCharacters = request.maxSourceExcerptCharacters ?? PROJECT_CONTEXT_DEFAULT_EXCERPT_CHARACTERS
+  // Keep the source-excerpt budget at 50,000 characters even when an older
+  // caller still sends the previous 6,000-character value. This is separate
+  // from the assembled-context budget, which also includes metadata.
+  const requestedExcerptCharacters = request.maxSourceExcerptCharacters ?? PROJECT_CONTEXT_DEFAULT_EXCERPT_CHARACTERS
+  const maxExcerptCharacters = Math.min(
+    PROJECT_CONTEXT_HARD_MAX_EXCERPT_CHARACTERS,
+    Math.max(requestedExcerptCharacters, PROJECT_CONTEXT_DEFAULT_EXCERPT_CHARACTERS),
+  )
   const maxTotalCharacters = request.maxTotalCharacters ?? PROJECT_CONTEXT_DEFAULT_TOTAL_CHARACTERS
-  const includeDependencies = request.includeDependencies !== false
-  const includeMemories = request.includeMemories !== false
-  const includeSourceExcerpts = request.includeSourceExcerpts !== false
+  console.info('[ContextRetrieval] Context budgets:', {
+    requestedExcerptCharacters,
+    effectiveExcerptCharacters: maxExcerptCharacters,
+    defaultExcerptCharacters: PROJECT_CONTEXT_DEFAULT_EXCERPT_CHARACTERS,
+    hardExcerptCharacters: PROJECT_CONTEXT_HARD_MAX_EXCERPT_CHARACTERS,
+    effectiveTotalCharacters: maxTotalCharacters,
+    defaultTotalCharacters: PROJECT_CONTEXT_DEFAULT_TOTAL_CHARACTERS,
+    hardTotalCharacters: PROJECT_CONTEXT_HARD_MAX_TOTAL_CHARACTERS,
+  })
+  const includeDependencies = !directoryStructureQuery && request.includeDependencies !== false
+  const includeMemories = !directoryStructureQuery && request.includeMemories !== false
+  const includeSourceExcerpts = !directoryStructureQuery && request.includeSourceExcerpts !== false
 
-  const inventory = await scanProjectWorkspace()
+  // Generated output is normally excluded to keep routine retrieval fast. When the
+  // user or cloud handoff explicitly asks about dist/build output, include dist in
+  // this fresh inventory even when it is listed in .gitignore.
+  const inspectGeneratedOutput = /\b(dist|distribution|compiled output|build output|generated output)\b/i.test(query)
+  const inventory = await scanProjectWorkspace({ includeGeneratedDirectories: inspectGeneratedOutput })
+  const baseWorkspaceOverview = await buildProjectWorkspaceOverview(inventory.workspaceRoot, inventory)
+  const directoryTreeBudget = Math.max(512, Math.min(3_500, maxTotalCharacters - JSON.stringify(baseWorkspaceOverview).length - 256))
+  const directoryInventory = directoryStructureQuery ? formatWorkspaceDirectoryTree(inventory, directoryTreeBudget) : null
+  // Directory questions use a deterministic scanner-derived tree. Keep it in
+  // the workspace overview so it survives the final context assembly rather
+  // than competing with code excerpts for the ordinary 7,000-character budget.
+  const workspaceOverview = directoryInventory
+    ? { ...baseWorkspaceOverview, directoryTree: directoryInventory.tree }
+    : baseWorkspaceOverview
   const symbolIndex = await buildProjectSymbolIndex(inventory)
   const dependencyGraph = includeDependencies
     ? await buildProjectDependencyGraph(inventory, symbolIndex)
     : null
   const realRoot = inventory.workspaceRoot
   const warnings: ProjectContextRetrievalWarning[] = []
-  const executionFlow = await buildProjectExecutionFlow(inventory, symbolIndex, dependencyGraph, query, tokens)
+  const executionFlow = await buildProjectExecutionFlow(inventory, symbolIndex, dependencyGraph, query, retrievalTokens, {
+    sourceFileMaxBytes: PROJECT_CONTEXT_SOURCE_FILE_MAX_BYTES,
+    readSourceFile: readProjectContextSourceFile,
+    getProjectSymbolName,
+    hasExportModifier,
+  })
+
+  // Model-led repository discovery. Model proposals are verified against the
+  // fresh inventory, symbol index, import graph and AST call records before use.
+  // Existing deterministic retrieval remains authoritative and is the fallback.
+  const repositoryExploration = await exploreRepository({
+    query,
+    // Pass the scanner's full structural inventory separately from indexed
+    // files. This includes nested and ignored directory names without treating
+    // directories as readable source files.
+    directories: inventory.directories,
+    files: inventory.files.map((file) => ({
+      path: file.path,
+      name: file.name,
+      language: file.language,
+      sizeBytes: file.sizeBytes,
+    })),
+    symbols: symbolIndex.symbols.map((symbol) => ({
+      name: symbol.name,
+      kind: symbol.kind,
+      path: symbol.path,
+      line: symbol.line,
+      endLine: symbol.endLine,
+      detail: symbol.detail,
+    })),
+    functions: executionFlow.functions.map((fn) => ({
+      name: fn.name,
+      path: fn.path,
+      line: fn.line,
+      endLine: fn.endLine,
+      calls: fn.calls,
+    })),
+    imports: symbolIndex.imports.map((entry) => {
+      const sourceNode = dependencyGraph?.nodes.find((node) => node.path === entry.path)
+      const targetPath = dependencyGraph?.edges
+        .filter((edge) => edge.source === sourceNode?.id && edge.moduleSpecifier === entry.moduleSpecifier)
+        .map((edge) => dependencyGraph.nodes.find((node) => node.id === edge.target)?.path ?? null)
+        .find((value): value is string => Boolean(value)) ?? null
+      return {
+        path: entry.path,
+        moduleSpecifier: entry.moduleSpecifier,
+        names: entry.names,
+        targetPath,
+      }
+    }),
+    readFile: async (relativePath) => {
+      const source = await readProjectContextSourceFile(realRoot, relativePath)
+      return source?.content ?? null
+    },
+  } as Parameters<typeof exploreRepository>[0])
+  // Never inject free-form model search terms into global ranking: generic or
+  // noisy terms can contaminate every candidate. Only exact indexed symbols may
+  // enrich deterministic retrieval tokens. Explorer path boosts stay modest.
+  const explorerSymbolTerms = repositoryExploration.verifiedSymbols.flatMap((symbol) => getProjectContextTokens(symbol.name))
+  retrievalTokens = [...new Set([...retrievalTokens, ...explorerSymbolTerms])].slice(0, 140)
+  const explorerBoostByPath = new Map<string, number>(
+    repositoryExploration.discoveredPaths.map((filePath, index): [string, number] => [filePath, Math.max(8, 24 - index)]),
+  )
+  console.info('[RepositoryExplorer] Discovery diagnostics:', {
+    model: repositoryExploration.model,
+    iterations: repositoryExploration.iterations,
+    stoppedReason: repositoryExploration.stoppedReason,
+    verifiedPaths: repositoryExploration.discoveredPaths,
+    verifiedSymbols: repositoryExploration.verifiedSymbols.map(({ name, path: filePath }) => ({ name, path: filePath })),
+    verifiedRelationships: repositoryExploration.relationships.length,
+    searchTerms: repositoryExploration.searchTerms,
+  })
 
   if (!inventory.complete || !symbolIndex.complete || (dependencyGraph && !dependencyGraph.complete)) {
     warnings.push({
@@ -3468,24 +4238,25 @@ async function retrieveProjectContext(
 
   const scoredFiles: ScoredProjectContextFile[] = inventory.files
     .map((file) => {
-      const pathScore = scoreProjectContextText(file.path, tokens)
-      const nameScore = scoreProjectContextText(file.name, tokens) * 2
+      const pathScore = scoreProjectContextText(file.path, retrievalTokens)
+      const nameScore = scoreProjectContextText(file.name, retrievalTokens) * 2
       const matchingSymbols = (symbolsByPath.get(file.path) ?? []).filter((symbol) =>
-        scoreProjectContextText(`${symbol.name} ${symbol.containerName ?? ''} ${symbol.detail ?? ''}`, tokens) > 0,
+        scoreProjectContextText(`${symbol.name} ${symbol.containerName ?? ''} ${symbol.detail ?? ''}`, retrievalTokens) > 0,
       )
       const symbolScore = matchingSymbols.reduce((total, symbol) =>
-        total + scoreProjectContextText(`${symbol.name} ${symbol.containerName ?? ''} ${symbol.detail ?? ''}`, tokens)
+        total + scoreProjectContextText(`${symbol.name} ${symbol.containerName ?? ''} ${symbol.detail ?? ''}`, retrievalTokens)
           * (2 + getProjectContextSymbolWeight(symbol.kind)),
       0)
       const dependencyBoost = Math.min(dependencyTouchesByPath.get(file.path) ?? 0, 4)
       const executionBoost = Math.min(executionFlow.pathsByFile.get(file.path) ?? 0, 30)
+      const explorerBoost = explorerBoostByPath.get(file.path) ?? 0
       const configurationPenalty = getProjectContextFilePenalty(file.path)
-      const score = Math.max(0, pathScore + nameScore + symbolScore + dependencyBoost + executionBoost - configurationPenalty)
+      const score = Math.max(0, pathScore + nameScore + symbolScore + dependencyBoost + executionBoost + explorerBoost - configurationPenalty)
       return {
         file,
         score,
         reason: score > 0
-          ? `${getProjectContextReason(score, 'file names, paths, and implementation symbols')}${executionBoost > 0 ? ' Contains a function on a statically resolved execution path.' : ''}${dependencyBoost > 0 ? ' Dependency-connected file.' : ''}${configurationPenalty > 0 ? ' Configuration-file ranking penalty applied.' : ''}`
+          ? `${getProjectContextReason(score, 'file names, paths, and implementation symbols')}${executionBoost > 0 ? ' Contains a function on a statically resolved execution path.' : ''}${dependencyBoost > 0 ? ' Dependency-connected file.' : ''}${explorerBoost > 0 ? ' Selected by model-led repository exploration and verified against the workspace index.' : ''}${configurationPenalty > 0 ? ' Configuration-file ranking penalty applied.' : ''}`
           : '',
       }
     })
@@ -3493,10 +4264,33 @@ async function retrieveProjectContext(
     .sort((a, b) => b.score - a.score || a.file.path.localeCompare(b.file.path))
     .slice(0, maxFiles)
 
+  console.info('[ContextRetrieval] File shortlist:', {
+    maxFiles,
+    selectedFiles: scoredFiles.map(({ file, score }) => ({
+      path: file.path,
+      score,
+      executionPathCount: executionFlow.pathsByFile.get(file.path) ?? 0,
+      explorerSelected: explorerBoostByPath.has(file.path),
+    })),
+  })
+  console.info('[ContextRetrieval] Resolved execution-flow functions:', {
+    totalFunctions: executionFlow.functions.length,
+    scoredFunctions: executionFlow.scoresByFunctionId.size,
+    functions: executionFlow.functions
+      .filter((fn) => executionFlow.scoresByFunctionId.has(fn.id))
+      .map((fn) => ({
+        name: fn.name,
+        path: fn.path,
+        line: fn.line,
+        endLine: fn.endLine,
+        score: executionFlow.scoresByFunctionId.get(fn.id) ?? 0,
+      })),
+  })
+
   const scoredSymbols: ScoredProjectContextSymbol[] = symbolIndex.symbols
     .map((symbol) => {
-      const nameScore = scoreProjectContextText(symbol.name, tokens) * 3
-      const detailScore = scoreProjectContextText(`${symbol.containerName ?? ''} ${symbol.detail ?? ''} ${symbol.path}`, tokens)
+      const nameScore = scoreProjectContextText(symbol.name, retrievalTokens) * 3
+      const detailScore = scoreProjectContextText(`${symbol.containerName ?? ''} ${symbol.detail ?? ''} ${symbol.path}`, retrievalTokens)
       const matchScore = nameScore + detailScore
       const executionFunction = executionFunctionsBySymbolKey.get(`${symbol.path}::${symbol.name}::${symbol.line}`)
       const executionBoost = executionFunction
@@ -3517,8 +4311,8 @@ async function retrieveProjectContext(
 
   const scoredMemories: ScoredProjectContextMemory[] = memoryRecords
     .map((record) => {
-      const titleScore = scoreProjectContextText(record.title, tokens) * 3
-      const contentScore = scoreProjectContextText(record.content, tokens)
+      const titleScore = scoreProjectContextText(record.title, retrievalTokens) * 3
+      const contentScore = scoreProjectContextText(record.content, retrievalTokens)
       const categoryBoost = record.category === 'architecture' ? 1 : 0
       const score = titleScore + contentScore + categoryBoost
       return {
@@ -3597,6 +4391,36 @@ async function retrieveProjectContext(
   }
 
   const sourceExcerpts: ProjectContextSourceExcerpt[] = []
+
+  // Deterministic startup reads are verified file contents, not model-selected
+  // suggestions. Insert them before ordinary excerpts so the final context
+  // budget preserves package manifests and startup/activation source first.
+  // The explorer has already constrained each read to the workspace and its
+  // per-file/total evidence limits; line numbers are reconstructed here from
+  // the exact returned contents for reliable source citations in the answer.
+  if (includeSourceExcerpts && repositoryExploration.deterministicEvidence.length > 0) {
+    for (const evidence of repositoryExploration.deterministicEvidence) {
+      const lines = evidence.content.split(/\r?\n/)
+      const numberedContent = lines
+        .map((line, index) => `${index + 1}: ${line}`)
+        .join('\n')
+      sourceExcerpts.push({
+        path: evidence.path,
+        startLine: 1,
+        endLine: Math.max(1, evidence.lineCount),
+        content: numberedContent,
+        reason: 'Deterministic startup read: exact source content read directly from the workspace before model-led exploration.',
+      })
+    }
+    console.info('[RepositoryExplorer] Deterministic source evidence:', {
+      files: repositoryExploration.deterministicEvidence.map((entry) => ({
+        path: entry.path,
+        lineCount: entry.lineCount,
+        characters: entry.content.length,
+      })),
+    })
+  }
+
   if (includeSourceExcerpts) {
     // Event-message origins are easy to lose when high-scoring backend files
     // consume the excerpt budget first. Give sender functions an earlier turn
@@ -3632,7 +4456,20 @@ async function retrieveProjectContext(
       a.file.path.localeCompare(b.file.path),
     )
 
-    // Collect candidates before extracting anything. The previous greedy loop
+    // Collect candidates before extracting anything.
+    console.info('[ContextRetrieval] Excerpt source files:', {
+      scoredFileCount: scoredFiles.length,
+      messageOriginPaths: [...messageOriginPaths],
+      eventListenerPaths: [...eventListenerPaths],
+      excerptFiles: excerptFiles.map(({ file, score }) => ({
+        path: file.path,
+        score,
+        isMessageOrigin: messageOriginPaths.has(file.path),
+        isEventListener: eventListenerPaths.has(file.path),
+      })),
+    })
+
+    // The previous greedy loop
     // gave the first file nearly the entire budget, which could leave later
     // execution-path functions with only their declarations. A fair per-range
     // allocation keeps high-priority sender, receiver, and callee excerpts
@@ -3678,8 +4515,9 @@ async function retrieveProjectContext(
         const directCalleeNames = new Set(
           (primaryFunction?.calls ?? []).map((call) => call.name.toLowerCase()),
         )
-        const directCalleeRanges = fileExecutionFunctions
+        const directCalleeFunctions = fileExecutionFunctions
           .filter((fn) => directCalleeNames.has(fn.name.toLowerCase()))
+        const directCalleeRanges = directCalleeFunctions
           .map((fn) => ({
             startLine: fn.line,
             endLine: fn.endLine,
@@ -3688,8 +4526,81 @@ async function retrieveProjectContext(
           }))
           .sort((a, b) => a.depth - b.depth || b.score - a.score || a.startLine - b.startLine)
 
+        // Expand one additional call-graph hop from the primary function's
+        // direct callees. This captures preparation helpers called by the
+        // request function (inventory, ranking, context assembly) without
+        // recursively walking the whole project.
+        const secondHopNames = new Set(
+          directCalleeFunctions.flatMap((fn) => fn.calls.map((call) => call.name.toLowerCase())),
+        )
+        const secondHopRanges = fileExecutionFunctions
+          .filter((fn) =>
+            secondHopNames.has(fn.name.toLowerCase()) &&
+            !directCalleeNames.has(fn.name.toLowerCase()) &&
+            fn.id !== primaryFunction?.id,
+          )
+          .map((fn) => ({
+            startLine: fn.line,
+            endLine: fn.endLine,
+            score: executionFlow.scoresByFunctionId.get(fn.id) ?? 0,
+            depth: executionFlow.depthByFunctionId.get(fn.id) ?? Number.MAX_SAFE_INTEGER,
+          }))
+          .sort((a, b) => a.depth - b.depth || b.score - a.score || a.startLine - b.startLine)
+
+        // Explicitly recover the project-context preparation chain from the
+        // Ollama request entry point. The general excerptRanges list is capped
+        // and depth/score sorted, so important downstream helpers can otherwise
+        // be displaced before candidate allocation ever sees them.
+        const contextPreparationRoots = fileExecutionFunctions.filter((fn) =>
+          /stream.*(ollama|chat)|(ollama|chat).*stream/i.test(fn.name),
+        )
+        const contextPreparationFirstHopNames = new Set(
+          contextPreparationRoots.flatMap((fn) => fn.calls.map((call) => call.name.toLowerCase())),
+        )
+        const contextPreparationFirstHopFunctions = fileExecutionFunctions.filter((fn) =>
+          contextPreparationFirstHopNames.has(fn.name.toLowerCase()),
+        )
+        const contextPreparationSecondHopNames = new Set(
+          contextPreparationFirstHopFunctions.flatMap((fn) => fn.calls.map((call) => call.name.toLowerCase())),
+        )
+        const contextSelectionFunction = fileExecutionFunctions.find((fn) =>
+          /^buildprojectcontext$/i.test(fn.name),
+        )
+        // rankProjectFile is a direct dependency of buildProjectContext.
+        // Resolve it from that function's recorded call list rather than relying
+        // on a second-hop expansion rooted at whichever function ranked first.
+        const contextSelectionCalls = new Set(
+          (contextSelectionFunction?.calls ?? []).map((call) => call.name.toLowerCase()),
+        )
+        // The lightweight call collector can miss a direct identifier call in
+        // some function-body shapes. Confirm the concrete call site in the
+        // already-parsed function body as a deterministic fallback.
+        const contextSelectionCallsRankProjectFile =
+          contextSelectionCalls.has('rankprojectfile') ||
+          /\brankProjectFile\s*\(/i.test(contextSelectionFunction?.bodyText ?? '')
+        const contextPreparationTargets = [
+          ...fileExecutionFunctions.filter((fn) =>
+            /^(getworkspaceinventory|buildprojectcontext)$/i.test(fn.name) &&
+            contextPreparationFirstHopNames.has(fn.name.toLowerCase()),
+          ),
+          ...fileExecutionFunctions.filter((fn) =>
+            /^rankprojectfile$/i.test(fn.name) &&
+            (contextSelectionCallsRankProjectFile ||
+              contextPreparationSecondHopNames.has(fn.name.toLowerCase())),
+          ),
+        ]
+        const contextPreparationTargetIds = new Set(contextPreparationTargets.map((fn) => fn.id))
+        const contextPreparationRanges = contextPreparationTargets
+          .map((fn) => ({
+            startLine: fn.line,
+            endLine: fn.endLine,
+            score: executionFlow.scoresByFunctionId.get(fn.id) ?? 0,
+            depth: executionFlow.depthByFunctionId.get(fn.id) ?? Number.MAX_SAFE_INTEGER,
+          }))
+          .sort((a, b) => a.startLine - b.startLine)
+
         const excerptRanges = preferredFunctionRanges.length > 0
-          ? [preferredFunctionRanges[0], ...directCalleeRanges].slice(0, 2)
+          ? [preferredFunctionRanges[0], ...directCalleeRanges, ...secondHopRanges].slice(0, 5)
           : []
         const rangesToExtract = excerptRanges.length > 0 ? excerptRanges : [null]
         const primaryFunctionName = primaryFunction?.name ?? ''
@@ -3744,6 +4655,22 @@ async function retrieveProjectContext(
               functionName: primaryFunction.name,
             })
           }
+          // The streaming function is split into request/stream segments above,
+          // so emit its reachable preparation helpers separately rather than
+          // losing them when the ordinary range list is bypassed.
+          for (const helperRange of [...directCalleeRanges, ...secondHopRanges].slice(0, 3)) {
+            const helperFunction = fileExecutionFunctions.find((fn) =>
+              fn.line === helperRange.startLine && fn.endLine === helperRange.endLine,
+            )
+            if (!helperFunction) continue
+            excerptCandidates.push({
+              path: file.path,
+              content: source.content,
+              symbolLines,
+              preferredRange: helperRange,
+              functionName: helperFunction.name,
+            })
+          }
         } else {
           for (const preferredRange of rangesToExtract) {
             excerptCandidates.push({
@@ -3758,6 +4685,68 @@ async function retrieveProjectContext(
                 : null,
             })
           }
+        }
+
+        // Segment the Ollama function independently of which function happens
+        // to rank first in this file. The request handler can be the primary
+        // function while streamOllamaChat is only a direct callee; in that case
+        // the older primary-only split path never runs.
+        for (const streamingFunction of fileExecutionFunctions.filter((fn) =>
+          /stream.*(ollama|chat)|(ollama|chat).*stream/i.test(fn.name),
+        )) {
+          const fileLines = source.content.split(/\r?\n/)
+          const readerLineIndex = fileLines.findIndex((line, index) =>
+            index + 1 >= streamingFunction.line &&
+            index + 1 <= streamingFunction.endLine &&
+            /(?:response\.body\.getReader\s*\(|\.getReader\s*\()/i.test(line),
+          )
+          if (readerLineIndex < 0) continue
+          const streamStartLine = Math.max(streamingFunction.line, readerLineIndex + 1 - 4)
+          const requestEndLine = streamStartLine - 1
+          const streamScore = executionFlow.scoresByFunctionId.get(streamingFunction.id) ?? 0
+          const streamDepth = executionFlow.depthByFunctionId.get(streamingFunction.id) ?? 0
+          if (requestEndLine >= streamingFunction.line) {
+            excerptCandidates.push({
+              path: file.path,
+              content: source.content,
+              symbolLines,
+              preferredRange: {
+                startLine: streamingFunction.line,
+                endLine: requestEndLine,
+                score: streamScore,
+                depth: streamDepth,
+              },
+              functionName: `${streamingFunction.name}::request-segment`,
+            })
+          }
+          excerptCandidates.push({
+            path: file.path,
+            content: source.content,
+            symbolLines,
+            preferredRange: {
+              startLine: streamStartLine,
+              endLine: streamingFunction.endLine,
+              score: streamScore,
+              depth: streamDepth,
+            },
+            functionName: `${streamingFunction.name}::stream-segment`,
+          })
+        }
+
+        // Emit each verified context-preparation helper as its own candidate,
+        // even when the ordinary top-five call-graph range cap would omit it.
+        for (const helperFunction of contextPreparationTargets) {
+          const helperRange = contextPreparationRanges.find((range) =>
+            range.startLine === helperFunction.line && range.endLine === helperFunction.endLine,
+          )
+          if (!helperRange || contextPreparationTargetIds.has(helperFunction.id) === false) continue
+          excerptCandidates.push({
+            path: file.path,
+            content: source.content,
+            symbolLines,
+            preferredRange: helperRange,
+            functionName: helperFunction.name,
+          })
         }
 
         // Function-level excerpts can hide the exact switch branch or streaming
@@ -3791,6 +4780,16 @@ async function retrieveProjectContext(
     }
 
     if (excerptCandidates.length > 0 && maxExcerptCharacters > 0) {
+      console.info('[ContextRetrieval] Generated excerpt candidates:', {
+        count: excerptCandidates.length,
+        candidates: excerptCandidates.map((candidate) => ({
+          path: candidate.path,
+          functionName: candidate.functionName,
+          startLine: candidate.preferredRange?.startLine ?? null,
+          endLine: candidate.preferredRange?.endLine ?? null,
+        })),
+      })
+
       // When a task explicitly names implementation functions, resolve those
       // identifiers against the indexed function inventory before allocating
       // excerpts. This prevents unrelated high-overlap functions from taking
@@ -3798,6 +4797,8 @@ async function retrieveProjectContext(
       // the query's explicit names cannot be resolved reliably.
       const explicitFunctionNames = [...new Set(
         (query.match(/\b[a-zA-Z_$][a-zA-Z0-9_$]*[A-Z][a-zA-Z0-9_$]*\b/g) ?? [])
+          // Acronyms such as AI, API, and UI are concepts, not function targets.
+          .filter((name) => name !== name.toUpperCase())
           .map((name) => name.toLowerCase()),
       )]
       const resolvedExplicitNames = new Set(
@@ -3807,40 +4808,78 @@ async function retrieveProjectContext(
       )
       const eventListenerNames = new Set(
         executionFlow.functions
-          .filter((fn) => isExecutionFlowEventListener(fn.name, fn.bodyText))
+          // Require a listener-like function name as well as stream-event
+          // evidence. Enclosing components and anonymous callbacks can contain
+          // the same event cases without being useful listener targets.
+          .filter((fn) =>
+            /^(handle|on)[a-z0-9_$]*(message|event|listener)/i.test(fn.name) &&
+            isExecutionFlowEventListener(fn.name, fn.bodyText),
+          )
           .map((fn) => fn.name.toLowerCase()),
       )
-      const resolvedStageNames = new Set([...resolvedExplicitNames, ...eventListenerNames])
-      const hasReliableExplicitTargets = resolvedExplicitNames.size >= 2 || eventListenerNames.size > 0
-      const candidatesForAllocation = hasReliableExplicitTargets
-        ? excerptCandidates.filter((candidate) => {
-            const candidateName = (candidate.functionName ?? '').toLowerCase().split('::')[0]
-            return resolvedStageNames.has(candidateName)
-          })
-        : excerptCandidates
+      // Listener discovery helps reserve the listener stage, but must not by
+      // itself activate restrictive filtering of the connected execution flow.
+      const hasReliableExplicitTargets = resolvedExplicitNames.size >= 2
+      // Explicit identifiers influence priority, but never suppress mandatory
+      // stages connected through message events or static calls.
+      const candidatesForAllocation = excerptCandidates
 
-      // Reserve retrieval capacity for the three semantic stages of a
-      // request/response flow before allowing ordinary relevance candidates
-      // to compete. This prevents two excerpts from the same extension file
-      // from occupying all available slots and displacing an event listener.
-      const minimumUsefulExcerptBudget = 1_500
+      // Reserve every required stage of the request/response flow before
+      // ordinary relevance candidates compete. This protects both sides of
+      // the IPC boundary and the downstream stream listener.
+      const minimumUsefulExcerptBudget = 2_500
       const candidateLimit = Math.max(1, Math.floor(maxExcerptCharacters / minimumUsefulExcerptBudget))
       const explicitNameOrder = new Map(explicitFunctionNames.map((name, index) => [name, index]))
-      type ExecutionStage = 'sender' | 'ollama-request' | 'ollama-stream' | 'listener'
+      const excerptCap = 20_000
+      type ExecutionStage =
+        | 'webview-sender'
+        | 'extension-receiver'
+        | 'ollama-request'
+        | 'ollama-stream'
+        | 'listener'
+        | 'context-inventory'
+        | 'context-selection'
+        | 'context-ranking'
       const getCandidateStage = (candidate: typeof excerptCandidates[number]): ExecutionStage | null => {
         const baseName = (candidate.functionName ?? '').toLowerCase().split('::')[0]
         const name = candidate.functionName?.toLowerCase() ?? ''
+        const filePath = candidate.path.toLowerCase()
         if (eventListenerNames.has(baseName)) return 'listener'
+        // Keep the Webview request origin distinct from the extension-host
+        // receiver. Both sides of the IPC boundary are mandatory trace stages.
+        if (
+          baseName === 'sendmessage' &&
+          /webview|renderer|ui/.test(filePath) &&
+          candidate.preferredRange &&
+          /postmessage\s*\(/i.test(
+            candidate.content.split(/\r?\n/).slice(
+              candidate.preferredRange.startLine - 1,
+              candidate.preferredRange.endLine,
+            ).join('\n'),
+          )
+        ) return 'webview-sender'
+        if (/^handlewebviewmessage$/i.test(baseName)) return 'extension-receiver'
+        if (/^getworkspaceinventory$/i.test(baseName)) return 'context-inventory'
+        if (/^buildprojectcontext$/i.test(baseName)) return 'context-selection'
+        if (/^rankprojectfile$/i.test(baseName)) return 'context-ranking'
         if (/stream.*(ollama|chat)|(ollama|chat).*stream/.test(baseName)) {
-          return name.includes('::stream-segment') ? 'ollama-stream' : 'ollama-request'
+          if (name.includes('::stream-segment')) return 'ollama-stream'
+          if (name.includes('::request-segment')) return 'ollama-request'
+          return null
         }
-        if (/handle.*(webview|message)|(webview|message).*handle/.test(baseName)) return 'sender'
         return null
       }
       const getCandidatePriority = (candidate: typeof excerptCandidates[number]): number => {
         const baseName = (candidate.functionName ?? '').toLowerCase().split('::')[0]
         const name = candidate.functionName?.toLowerCase() ?? ''
         const stage = getCandidateStage(candidate)
+        const isFocusedBranch = name.includes('::focused-branch')
+        // Prefer focused receiver/listener branches over broad enclosing
+        // functions so unrelated switch cases do not consume their stage slots.
+        if (stage === 'webview-sender') return 0
+        if (isFocusedBranch && stage === 'extension-receiver') return 1
+        if (isFocusedBranch && stage === 'listener') return explicitFunctionNames.length
+        if (stage === 'context-inventory' || stage === 'context-selection' || stage === 'context-ranking') return 2
         // Request setup and streaming are separate contiguous excerpts within
         // one logical Ollama stage; both are reserved before incidental matches.
         if (stage === 'ollama-request') return 2
@@ -3848,8 +4887,8 @@ async function retrieveProjectContext(
         if (hasReliableExplicitTargets && explicitNameOrder.has(baseName)) {
           return explicitNameOrder.get(baseName) ?? Number.MAX_SAFE_INTEGER
         }
+        if (stage === 'extension-receiver') return 2
         if (stage === 'listener') return explicitFunctionNames.length + 1
-        if (stage === 'sender') return 1
         if (/^(send|post|dispatch|emit|publish)/.test(name)) return 3
         if (candidate.path.toLowerCase().includes('provider')) return 5
         return 6
@@ -3872,12 +4911,18 @@ async function retrieveProjectContext(
       const prioritizedCandidates = [...deduplicatedCandidates.values()]
         .sort((a, b) => getCandidatePriority(a) - getCandidatePriority(b))
 
-      // Select one candidate for each stage first. Remaining slots are filled
-      // by the normal priority order, without duplicating an already reserved
-      // candidate. If the configured budget cannot support three minimum
-      // excerpts, preserve the stage order rather than silently dropping the
-      // downstream listener.
-      const reservedStages: ExecutionStage[] = ['sender', 'ollama-request', 'ollama-stream', 'listener']
+      // Select one candidate for each required stage first. Remaining slots
+      // are filled by relevance priority without duplicating reserved ranges.
+      const reservedStages: ExecutionStage[] = [
+        'webview-sender',
+        'extension-receiver',
+        'context-inventory',
+        'context-selection',
+        'context-ranking',
+        'ollama-request',
+        'ollama-stream',
+        'listener',
+      ]
       const reservedCandidates = reservedStages
         .map((stage) => prioritizedCandidates.find((candidate) => getCandidateStage(candidate) === stage))
         .filter((candidate): candidate is typeof excerptCandidates[number] => Boolean(candidate))
@@ -3890,26 +4935,46 @@ async function retrieveProjectContext(
           .map(getCandidateStage)
           .filter((stage): stage is ExecutionStage => stage !== null),
       )
+      const hasCompleteTraceStages = reservedStages.every((stage) => reservedStageSet.has(stage))
       const remainingCandidates = prioritizedCandidates.filter((candidate) => {
         const range = candidate.preferredRange
         const key = `${candidate.path.toLowerCase()}:${range?.startLine ?? 0}:${range?.endLine ?? 0}`
         const stage = getCandidateStage(candidate)
-        return !reservedKeys.has(key) && !(stage && reservedStageSet.has(stage))
+        const isPeripheralProviderHelper = hasCompleteTraceStages &&
+          candidate.path.toLowerCase().includes('provider') &&
+          !stage
+        // Do not let a broad enclosing component/function re-enter as an
+        // optional candidate when its source range overlaps a reserved focused
+        // branch (for example App::focused-branch overlapping handleMessage).
+        const overlapsReservedRange = Boolean(range) && reservedCandidates.some((reserved) => {
+          const reservedRange = reserved.preferredRange
+          return reserved.path.toLowerCase() === candidate.path.toLowerCase() &&
+            Boolean(reservedRange) &&
+            range!.startLine <= reservedRange!.endLine &&
+            reservedRange!.startLine <= range!.endLine
+        })
+        return !reservedKeys.has(key) &&
+          !(stage && reservedStageSet.has(stage)) &&
+          !isPeripheralProviderHelper &&
+          !overlapsReservedRange
       })
-      const excerptCap = 8_000
-      const getRequiredRangeCharacters = (candidate: typeof excerptCandidates[number]): number => {
+      // Estimate each candidate's real source-range size. Short stages such
+      // as Webview sendMessage() do not reserve thousands of unused characters;
+      // that capacity is redistributed to longer connected stages.
+      const getCandidateCharacterTarget = (candidate: typeof excerptCandidates[number]): number => {
         const range = candidate.preferredRange
-        if (!range) return minimumUsefulExcerptBudget
-        const candidateLines = candidate.content.split(/\r?\n/)
-        const start = Math.max(0, range.startLine - 1)
-        const end = Math.min(candidateLines.length, range.endLine)
-        return candidateLines.slice(start, end).join('\n').length + candidate.path.length + 64
+        if (!range) return excerptCap
+        const rangeText = candidate.content
+          .split(/\r?\n/)
+          .slice(range.startLine - 1, range.endLine)
+          .join('\n')
+        return Math.max(1, Math.min(excerptCap, rangeText.length))
       }
-      // Reserve enough room for each mandatory contiguous segment before
-      // admitting optional candidates. This avoids allocating a flat 1,500
-      // characters to a function range that needs several thousand characters.
+      // Reserve a useful floor for each required stage, capped by its actual
+      // source size, then distribute the remaining 50,000-character budget.
       const reservedAllocations = reservedCandidates.map((candidate) => ({
-        budget: Math.min(excerptCap, Math.max(minimumUsefulExcerptBudget, getRequiredRangeCharacters(candidate))),
+        budget: Math.min(minimumUsefulExcerptBudget, getCandidateCharacterTarget(candidate)),
+        targetCharacters: getCandidateCharacterTarget(candidate),
         weight: getExcerptWeight(candidate),
       }))
       const reservedBudget = reservedAllocations.reduce((sum, allocation) => sum + allocation.budget, 0)
@@ -3920,40 +4985,49 @@ async function retrieveProjectContext(
         Math.max(0, candidateLimit - reservedCandidates.length),
       )
       const selectedCandidates = [...reservedCandidates, ...remainingCandidates.slice(0, optionalCount)]
+
       function getExcerptWeight(candidate: typeof selectedCandidates[number]): number {
         const name = candidate.functionName?.toLowerCase() ?? ''
         const filePath = candidate.path.toLowerCase()
-        if (name.includes('focused-branch') && /stream.*(ollama|chat)|(ollama|chat).*stream/.test(name)) return 5
-        if (name.includes('focused-branch') && eventListenerNames.has(name.split('::')[0])) return 4.5
-        if (name.includes('focused-branch') && /handle.*(webview|message)|(webview|message).*handle/.test(name)) return 4.5
-        if (/stream.*(ollama|chat)|(ollama|chat).*stream/.test(name)) return 5
-        if (/handle.*(webview|message)|(webview|message).*handle/.test(name)) return 2.25
-        if (/^(send|post|dispatch|emit|publish)/.test(name)) return 1.5
+        if (name.includes('focused-branch') && /stream.*(ollama|chat)|(ollama|chat).*stream/.test(name)) return 6
+        if (name.includes('focused-branch') && eventListenerNames.has(name.split('::')[0])) return 7
+        if (name.includes('focused-branch') && /handle.*(webview|message)|(webview|message).*handle/.test(name)) return 4
+        if (/stream.*(ollama|chat)|(ollama|chat).*stream/.test(name)) return 6
+        if (/^sendmessage/.test(name) && /webview|renderer|ui/.test(filePath)) return 5
+        if (/^handlewebviewmessage/.test(name)) return 4
+        if (/handle.*(webview|message)|(webview|message).*handle/.test(name)) return 3
+        if (/^(send|post|dispatch|emit|publish)/.test(name)) return 2
         if (filePath.includes('provider') || /^(listmodels|getmodels)$/.test(name)) return 0.75
         return 1
       }
 
       const allocations = [
         ...reservedAllocations,
+        // Optional candidates receive no up-front floor. Their share is
+        // distributed only after mandatory stages have their minimum, so
+        // selecting an optional excerpt cannot consume all remaining capacity
+        // before weighted allocation begins.
         ...selectedCandidates.slice(reservedCandidates.length).map((candidate) => ({
-          budget: minimumUsefulExcerptBudget,
+          budget: 0,
+          targetCharacters: getCandidateCharacterTarget(candidate),
           weight: getExcerptWeight(candidate),
         })),
       ]
       let unallocatedBudget = Math.max(0, maxExcerptCharacters - allocations.reduce((sum, allocation) => sum + allocation.budget, 0))
 
-      // Weighted water-filling: distribute remaining characters by role, then
-      // redistribute any share that hits the per-excerpt cap.
+      // Weighted water-filling: distribute remaining characters by role,
+      // redistributing unused capacity when a short source range reaches its
+      // actual target size.
       while (unallocatedBudget > 0) {
         const eligible = allocations
           .map((allocation, index) => ({ allocation, index }))
-          .filter(({ allocation }) => allocation.budget < excerptCap)
+          .filter(({ allocation }) => allocation.budget < allocation.targetCharacters)
         if (eligible.length === 0) break
         const totalWeight = eligible.reduce((sum, item) => sum + item.allocation.weight, 0)
         let distributed = 0
         for (const { allocation } of eligible) {
           const share = Math.max(1, Math.floor(unallocatedBudget * allocation.weight / totalWeight))
-          const addition = Math.min(share, excerptCap - allocation.budget, unallocatedBudget - distributed)
+          const addition = Math.min(share, allocation.targetCharacters - allocation.budget, unallocatedBudget - distributed)
           if (addition <= 0) continue
           allocation.budget += addition
           distributed += addition
@@ -3963,17 +5037,60 @@ async function retrieveProjectContext(
         unallocatedBudget -= distributed
       }
 
+      console.info('[ContextRetrieval] Candidate allocation:', {
+        explicitFunctionNames,
+        resolvedExplicitNames: [...resolvedExplicitNames],
+        eventListenerNames: [...eventListenerNames],
+        hasReliableExplicitTargets,
+        candidatesBeforeFilter: excerptCandidates.length,
+        callGraphExpandedCandidates: excerptCandidates
+          .filter((candidate) => /^(getworkspaceinventory|buildprojectcontext|rankprojectfile)$/i.test((candidate.functionName ?? '').split('::')[0]))
+          .map((candidate) => ({ path: candidate.path, functionName: candidate.functionName, range: candidate.preferredRange })),
+        candidatesAfterFilter: candidatesForAllocation.length,
+        deduplicatedCandidates: deduplicatedCandidates.size,
+        prioritizedCandidates: prioritizedCandidates.map((candidate) => ({
+          path: candidate.path,
+          functionName: candidate.functionName,
+          stage: getCandidateStage(candidate),
+          priority: getCandidatePriority(candidate),
+        })),
+        reservedCandidates: reservedCandidates.map((candidate) => ({
+          path: candidate.path,
+          functionName: candidate.functionName,
+          stage: getCandidateStage(candidate),
+        })),
+        selectedCandidates: selectedCandidates.map((candidate, index) => ({
+          path: candidate.path,
+          functionName: candidate.functionName,
+          stage: getCandidateStage(candidate),
+          allocatedCharacters: allocations[index]?.budget ?? 0,
+          targetCharacters: allocations[index]?.targetCharacters ?? 0,
+        })),
+        maxExcerptCharacters,
+        excerptCap,
+        candidateLimit,
+        reservedBudget,
+        allocatedBudgetTotal: allocations.reduce((sum, allocation) => sum + allocation.budget, 0),
+        optionalCapacity,
+      })
+
       const emittedExcerptKeys = new Set<string>()
+      const extractedCandidateResults: Array<{
+        candidate: typeof selectedCandidates[number]
+        excerpt: ProjectContextSourceExcerpt | null
+      }> = []
       for (let index = 0; index < selectedCandidates.length; index += 1) {
         const candidate = selectedCandidates[index]
         const excerpt = extractProjectContextExcerpt(
           candidate.path,
           candidate.content,
-          tokens,
+          retrievalTokens,
           allocations[index].budget,
           candidate.symbolLines,
           candidate.preferredRange ? [candidate.preferredRange] : [],
+          candidate.functionName ?? '',
         )
+        extractedCandidateResults.push({ candidate, excerpt })
         if (!excerpt) continue
         // A final content-aware guard protects the response from duplicate
         // excerpts even when two candidates describe equivalent source windows
@@ -3984,11 +5101,89 @@ async function retrieveProjectContext(
         emittedExcerptKeys.add(excerptKey)
         sourceExcerpts.push(excerpt)
       }
+
+      const stageCompleteness = reservedStages.map((stage) => {
+        const candidateResult = extractedCandidateResults.find(
+          ({ candidate }) => getCandidateStage(candidate) === stage,
+        )
+        const candidate = candidateResult?.candidate
+        const excerpt = candidateResult?.excerpt
+        const range = candidate?.preferredRange
+        const hasOmittedGaps = Boolean(excerpt?.content.split('\n').some((line) => line.trim() === '…'))
+        const coversFullRange = Boolean(
+          excerpt && range &&
+          excerpt.startLine <= range.startLine &&
+          excerpt.endLine >= range.endLine &&
+          !hasOmittedGaps,
+        )
+        return {
+          stage,
+          candidateFound: Boolean(candidate),
+          excerptProduced: Boolean(excerpt),
+          complete: coversFullRange,
+          hasOmittedGaps,
+          allocatedCharacters: candidate
+            ? allocations[selectedCandidates.indexOf(candidate)]?.budget ?? 0
+            : 0,
+          requiredCharacters: candidate ? getCandidateCharacterTarget(candidate) : 0,
+          extractedCharacters: excerpt?.content.length ?? 0,
+          sourceRange: range
+            ? { startLine: range.startLine, endLine: range.endLine }
+            : null,
+          excerptRange: excerpt
+            ? { startLine: excerpt.startLine, endLine: excerpt.endLine }
+            : null,
+        }
+      })
+      const incompleteStages = stageCompleteness.filter((stage) => !stage.complete)
+      console.info('[ContextRetrieval] Execution-flow completeness:', {
+        complete: incompleteStages.length === 0,
+        stages: stageCompleteness,
+      })
+      if (incompleteStages.length > 0) {
+        warnings.push({
+          code: 'CONTEXT_LIMIT_REACHED',
+          message: `Execution-flow context is incomplete for: ${incompleteStages.map((stage) => stage.stage).join(', ')}. Some required source ranges were not fully included; inspect the completeness diagnostics before relying on the trace.`,
+        })
+      }
     }
   }
 
-  let totalCharacters = 0
+  const workspaceOverviewCharacters = JSON.stringify(workspaceOverview).length
+  let totalCharacters = workspaceOverviewCharacters
   let truncated = false
+  if (workspaceOverviewCharacters > maxTotalCharacters) {
+    throw new Error('The workspace overview exceeded the configured context budget. Reduce workspace size or increase the context budget.')
+  }
+
+  console.info('[ContextRetrieval] Workspace overview:', {
+    projectName: workspaceOverview.projectName,
+    scannedFileCount: workspaceOverview.scannedFileCount,
+    rootFiles: workspaceOverview.rootFiles.length,
+    topLevelDirectories: workspaceOverview.topLevelDirectories.length,
+    directoryStructureQuery,
+    directoryInventoryCharacters: directoryInventory?.tree.length ?? 0,
+    directoryInventoryOmittedEntries: directoryInventory?.omittedEntries ?? 0,
+    manifests: workspaceOverview.manifests.map((manifest) => manifest.path),
+    readmes: workspaceOverview.readmes.map((readme) => readme.path),
+    entryPointCandidates: workspaceOverview.entryPointCandidates.map((entry) => entry.path),
+    capabilityFiles: workspaceOverview.capabilityFiles.length,
+    capabilityDefinitions: workspaceOverview.capabilityDefinitions.map((item) => ({ kind: item.kind, name: item.name, path: item.path })),
+    mcpServers: workspaceOverview.mcpServers.map((item) => ({ name: item.name, configPath: item.configPath, transport: item.transport, command: item.command })),
+    capabilityGuides: workspaceOverview.capabilityGuides.map((guide) => guide.path),
+    characters: workspaceOverviewCharacters,
+  })
+
+  console.info('[ContextRetrieval] Extracted excerpts before total-context budget:', {
+    count: sourceExcerpts.length,
+    excerpts: sourceExcerpts.map((excerpt) => ({
+      path: excerpt.path,
+      startLine: excerpt.startLine,
+      endLine: excerpt.endLine,
+      characters: excerpt.content.length,
+    })),
+  })
+
   const addCharacterCost = (value: string) => {
     totalCharacters += value.length
     if (totalCharacters > maxTotalCharacters) truncated = true
@@ -4008,12 +5203,37 @@ async function retrieveProjectContext(
     return kept
   }
 
-  const budgetedArchitecture = trimByBudget(architecture, (item) => `${item.title}\n${item.content}`)
-  const budgetedFiles = trimByBudget(relevantFiles, (item) => `${item.path}\n${item.reason}`)
-  const budgetedSymbols = trimByBudget(symbols, (item) => `${item.name}\n${item.path}\n${item.reason}`)
-  const budgetedDependencies = trimByBudget(dependencies, (item) => `${item.sourcePath}\n${item.targetPath}\n${item.moduleSpecifier}`)
-  const budgetedMemories = trimByBudget(projectMemories, (item) => `${item.title}\n${item.content}`)
-  const budgetedExcerpts = trimByBudget(sourceExcerpts, (item) => `${item.path}\n${item.content}`)
+  // Source excerpts are the primary evidence for code-tracing tasks. Reserve
+  // the assembled-context budget for them before adding lower-priority metadata.
+  const budgetedExcerpts = directoryStructureQuery ? [] : trimByBudget(sourceExcerpts, (item) => `${item.path}\n${item.content}`)
+  const budgetedArchitecture = directoryStructureQuery ? [] : trimByBudget(architecture, (item) => `${item.title}\n${item.content}`)
+  const budgetedFiles = directoryStructureQuery ? [] : trimByBudget(relevantFiles, (item) => `${item.path}\n${item.reason}`)
+  const budgetedSymbols = directoryStructureQuery ? [] : trimByBudget(symbols, (item) => `${item.name}\n${item.path}\n${item.reason}`)
+  const budgetedDependencies = directoryStructureQuery ? [] : trimByBudget(dependencies, (item) => `${item.sourcePath}\n${item.targetPath}\n${item.moduleSpecifier}`)
+  const budgetedMemories = directoryStructureQuery ? [] : trimByBudget(projectMemories, (item) => `${item.title}\n${item.content}`)
+
+  console.info('[ContextRetrieval] Final context budget:', {
+    sourceExcerptBudget: maxExcerptCharacters,
+    assembledContextBudget: maxTotalCharacters,
+    assembledCharacters: totalCharacters,
+    sourceExcerptCharacters: budgetedExcerpts.reduce(
+      (sum, excerpt) => sum + excerpt.path.length + excerpt.content.length + 1,
+      0,
+    ),
+    sourceExcerptCount: budgetedExcerpts.length,
+    truncated,
+  })
+
+  // Temporary diagnostics: report the actual excerpts that survive final budgeting.
+  console.info('[ContextRetrieval] Selected source excerpts:', {
+    count: budgetedExcerpts.length,
+    excerpts: budgetedExcerpts.map((excerpt) => ({
+      path: excerpt.path,
+      startLine: excerpt.startLine,
+      endLine: excerpt.endLine,
+      characters: excerpt.content.length,
+    })),
+  })
 
   if (truncated) {
     warnings.push({
@@ -4025,7 +5245,7 @@ async function retrieveProjectContext(
   if (relevantFiles.length === 0 && symbols.length === 0 && architecture.length === 0 && projectMemories.length === 0) {
     warnings.push({
       code: 'UNSUPPORTED_QUERY',
-      message: 'No indexed files, symbols, or saved memories matched the task terms. Try a more specific identifier or feature name.',
+      message: 'No task-specific files, symbols, or saved memories matched the task terms. The baseline workspace overview is still available; try a more specific identifier or feature name for implementation details.',
     })
   }
 
@@ -4034,6 +5254,7 @@ async function retrieveProjectContext(
     query,
     generatedAt: Date.now(),
     retrievalMethod: 'hybrid',
+    workspaceOverview,
     architecture: budgetedArchitecture,
     relevantFiles: budgetedFiles,
     symbols: budgetedSymbols,
@@ -4046,6 +5267,7 @@ async function retrieveProjectContext(
       symbolsIncluded: budgetedSymbols.length,
       memoriesIncluded: budgetedArchitecture.length + budgetedMemories.length,
       sourceExcerptsIncluded: budgetedExcerpts.length,
+      workspaceOverviewCharacters,
       totalCharacters,
       truncated,
     },
@@ -4303,157 +5525,345 @@ ipcMain.handle(
   },
 )
 
-// Check Ollama connection
-ipcMain.handle('ollama:get-status', async () => {
+
+function assertAuthorizedMainFrame(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): void {
+  if (
+    !mainWindow ||
+    event.sender !== mainWindow.webContents ||
+    event.senderFrame !== event.sender.mainFrame
+  ) {
+    throw new Error('Unauthorized IPC request.')
+  }
+}
+
+function disposeCodexClient(): void {
+  const client = codexClient
+  codexClient = null
+  codexAuthMethod = null
+  codexThreadId = null
+  activeCodexStream = null
+  if (client) {
+    void client.dispose()
+  }
+}
+
+ipcMain.handle('codex:connect', async (event) => {
+  assertAuthorizedMainFrame(event)
+
+  if (!workspaceRoot) {
+    throw new Error('Open a workspace before connecting Codex.')
+  }
+
+  if (codexClient) {
+    return {
+      connected: true,
+      authMethod: codexAuthMethod,
+    }
+  }
+
+  const client = new CodexAppServerClient(
+    { cwd: workspaceRoot },
+    {
+      onTextDelta: (delta) => {
+        const active = activeCodexStream
+        if (active && !active.sender.isDestroyed()) {
+          sendToRenderer(active.sender, 'codex:stream:delta', {
+            requestId: active.requestId,
+            delta,
+          })
+        }
+      },
+      onError: (error) => {
+        const active = activeCodexStream
+        if (active && !active.sender.isDestroyed()) {
+          sendToRenderer(active.sender, 'codex:stream:error', {
+            requestId: active.requestId,
+            error: error.message,
+          })
+        }
+      },
+      onFatalError: (error) => {
+        // Ignore callbacks from an obsolete client so it cannot clear a newer connection.
+        if (codexClient !== client) return
+
+        codexClient = null
+        codexAuthMethod = null
+        codexThreadId = null
+
+        const active = activeCodexStream
+        activeCodexStream = null
+
+        if (active && !active.sender.isDestroyed()) {
+          sendToRenderer(active.sender, 'codex:stream:error', {
+            requestId: active.requestId,
+            error: error.message,
+          })
+        }
+
+        // The renderer uses this event to reset its connected/thread UI state.
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          sendToRenderer(mainWindow.webContents, 'codex:connection-lost', {
+            error: error.message,
+          })
+        }
+
+        void client.dispose()
+      },
+    },
+  )
+
+  codexClient = client
+
+  try {
+    const auth = await client.connect()
+    codexAuthMethod = auth.authMethod
+    return {
+      connected: true,
+      authMethod: codexAuthMethod,
+    }
+  } catch (error) {
+    if (codexClient === client) {
+      codexClient = null
+      codexAuthMethod = null
+    }
+    await client.dispose()
+    throw error
+  }
+})
+
+ipcMain.handle('codex:start-read-only-thread', async (event) => {
+  assertAuthorizedMainFrame(event)
+
+  if (!codexClient) {
+    throw new Error('Connect Codex before starting a thread.')
+  }
+
+  const thread = await codexClient.startReadOnlyThread()
+  codexThreadId = thread.id
+  return thread
+})
+
+ipcMain.on('codex:send-stream', (event, requestId: unknown, message: unknown) => {
+  try {
+    assertAuthorizedMainFrame(event)
+  } catch {
+    return
+  }
+
+  if (!isValidRequestId(requestId)) {
+    sendToRenderer(event.sender, 'codex:stream:error', {
+      requestId: null,
+      error: 'Invalid Codex request ID.',
+    })
+    return
+  }
+
+  if (typeof message !== 'string' || !message.trim() || message.length > MAX_MESSAGE_SIZE) {
+    sendToRenderer(event.sender, 'codex:stream:error', {
+      requestId,
+      error: 'Codex message must contain 1–1,048,576 characters.',
+    })
+    return
+  }
+
+  if (!codexClient || !codexThreadId) {
+    sendToRenderer(event.sender, 'codex:stream:error', {
+      requestId,
+      error: 'Connect Codex and start a read-only thread first.',
+    })
+    return
+  }
+
+  if (activeCodexStream) {
+    sendToRenderer(event.sender, 'codex:stream:error', {
+      requestId,
+      error: 'A Codex request is already running.',
+    })
+    return
+  }
+
+  const active: ActiveCodexStream = { requestId, sender: event.sender }
+  activeCodexStream = active
+
+  void codexClient.sendMessage(message).then(
+    (result) => {
+      if (activeCodexStream !== active) return
+      sendToRenderer(active.sender, 'codex:stream:done', {
+        requestId,
+        response: result.content,
+        threadId: result.threadId,
+      })
+    },
+    (error) => {
+      if (activeCodexStream !== active) return
+      sendToRenderer(active.sender, 'codex:stream:error', {
+        requestId,
+        error: error instanceof Error ? error.message : 'Codex request failed.',
+      })
+    },
+  ).finally(() => {
+    if (activeCodexStream === active) {
+      activeCodexStream = null
+    }
+  })
+})
+
+ipcMain.on('codex:cancel-stream', (event, requestId: unknown) => {
+  try {
+    assertAuthorizedMainFrame(event)
+  } catch {
+    return
+  }
+
+  if (
+    !isValidRequestId(requestId) ||
+    !activeCodexStream ||
+    activeCodexStream.requestId !== requestId ||
+    activeCodexStream.sender.id !== event.sender.id ||
+    !codexClient
+  ) {
+    return
+  }
+
+  void codexClient.interrupt().catch((error) => {
+    sendToRenderer(event.sender, 'codex:stream:error', {
+      requestId,
+      error: error instanceof Error ? error.message : 'Unable to interrupt Codex.',
+    })
+  })
+})
+
+ipcMain.handle('codex:disconnect', async (event) => {
+  assertAuthorizedMainFrame(event)
+  disposeCodexClient()
+  return { connected: false }
+})
+
+// Ollama runtime controls. All operations are serialized in the main process.
+ipcMain.handle('ollama:get-status', async (event) => {
+  assertAuthorizedMainFrame(event)
   return getOllamaStatus()
 })
 
-// Retrieve installed Ollama models
-ipcMain.handle('ollama:get-models', async () => {
+ipcMain.handle('ollama:get-models', async (event) => {
+  assertAuthorizedMainFrame(event)
   return getOllamaModels()
 })
 
-// Existing non-streaming chat handler
-ipcMain.handle(
-  'ollama:chat',
-  async (
-    _event,
-    model: unknown,
-    messages: unknown,
-  ) => {
-    validateChatInput(model, messages)
+ipcMain.handle('ollama:get-running-models', async (event) => {
+  assertAuthorizedMainFrame(event)
+  return getOllamaRunningModels()
+})
 
-    return sendOllamaMessage(
-      model,
-      messages as OllamaMessage[],
-    )
-  },
-)
+ipcMain.handle('ollama:switch-model', async (event, model: unknown) => {
+  assertAuthorizedMainFrame(event)
+  if (typeof model !== 'string' || !model.trim() || model.length > 256) throw new Error('Invalid Ollama model name.')
+  if (ollamaKillSwitchActive) throw new Error('The local model kill switch is active.')
+  if (activeOllamaStreams.size > 0) throw new Error('Stop the active local generation before switching models.')
+  return withOllamaRuntimeLock(async () => {
+    if (ollamaKillSwitchActive) throw new Error('The local model kill switch is active.')
+    const installed = await getOllamaModels()
+    if (!installed.some((item) => item.name === model || item.model === model)) throw new Error(`Model is not installed in Ollama: ${model}`)
+    const unloadedModels = await ensureOnlyOllamaModelLoaded(model)
+    return { activeModel: model, unloadedModels }
+  })
+})
 
-// Start a streaming Ollama chat request
-ipcMain.on(
-  'ollama:chat-stream',
-  (event, requestId: unknown, model: unknown, messages: unknown) => {
-    if (!isValidRequestId(requestId)) {
-      sendToRenderer(event.sender, 'ollama:chat-stream:error', {
-        requestId: null,
-        error: 'Invalid streaming request ID.',
-      })
-
-      return
+ipcMain.handle('ollama:kill-all', async (event) => {
+  assertAuthorizedMainFrame(event)
+  if (ollamaKillSwitchPromise) return ollamaKillSwitchPromise
+  ollamaKillSwitchActive = true
+  for (const stream of activeOllamaStreams.values()) stream.controller.abort()
+  ollamaKillSwitchPromise = withOllamaRuntimeLock(async () => {
+    // Wait for active stream handlers to finish before unloading runners.
+    for (let attempt = 0; activeOllamaStreams.size > 0 && attempt < 100; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
     }
+    if (activeOllamaStreams.size > 0) throw new Error('Timed out waiting for local generation to stop.')
+    const running = await getOllamaRunningModels()
+    const unloadedModels = running.map((item) => item.name || item.model || '').filter(Boolean)
+    for (const name of unloadedModels) await unloadOllamaModel(name)
+    await waitForOllamaModels([])
+    return { stopped: true as const, unloadedModels }
+  }).finally(() => {
+    ollamaKillSwitchActive = false
+    ollamaKillSwitchPromise = null
+  })
+  return ollamaKillSwitchPromise
+})
 
-    const streamKey = getStreamKey(event.sender.id, requestId)
+ipcMain.handle('ollama:chat', async (event, model: unknown, messages: unknown) => {
+  assertAuthorizedMainFrame(event)
+  validateChatInput(model, messages)
+  if (ollamaKillSwitchActive) throw new Error('Local models are shutting down.')
+  if (activeOllamaStreams.size > 0) throw new Error('A local generation is already running.')
+  return withOllamaRuntimeLock(async () => {
+    if (ollamaKillSwitchActive) throw new Error('Local models are shutting down.')
+    await ensureOnlyOllamaModelLoaded(model)
+    return sendOllamaMessage(model, messages as OllamaMessage[])
+  })
+})
 
-    if (activeOllamaStreams.has(streamKey)) {
-      sendToRenderer(event.sender, 'ollama:chat-stream:error', {
-        requestId,
-        error: 'A request with this ID is already running.',
-      })
+ipcMain.on('ollama:chat-stream', (event, requestId: unknown, model: unknown, messages: unknown) => {
+  try { assertAuthorizedMainFrame(event) } catch { return }
+  const reject = (error: string) => sendToRenderer(event.sender, 'ollama:chat-stream:error', { requestId: isValidRequestId(requestId) ? requestId : null, error })
+  if (!isValidRequestId(requestId)) return reject('Invalid streaming request ID.')
+  if (ollamaKillSwitchActive || ollamaRuntimePending > 0) return reject('The local model runtime is busy. Try again after the current operation finishes.')
+  if (activeOllamaStreams.size > 0) return reject('Only one local generation can run at a time.')
+  try { validateChatInput(model, messages) } catch (error) { return reject(error instanceof Error ? error.message : 'Invalid chat request.') }
 
-      return
-    }
-
+  const streamKey = getStreamKey(event.sender.id, requestId)
+  const controller = new AbortController()
+  const sender = event.sender
+  const handleSenderDestroyed = () => controller.abort()
+  sender.once('destroyed', handleSenderDestroyed)
+  const active: ActiveOllamaStream = { controller, senderId: sender.id, completion: Promise.resolve() }
+  activeOllamaStreams.set(streamKey, active)
+  active.completion = (async () => {
     try {
-      validateChatInput(model, messages)
-    } catch (error) {
-      sendToRenderer(event.sender, 'ollama:chat-stream:error', {
-        requestId,
-        error:
-          error instanceof Error
-            ? error.message
-            : 'Invalid chat request.',
+      await withOllamaRuntimeLock(async () => {
+        if (ollamaKillSwitchActive || controller.signal.aborted) throw new DOMException('Generation was cancelled.', 'AbortError')
+        await ensureOnlyOllamaModelLoaded(model)
+        if (ollamaKillSwitchActive || controller.signal.aborted) throw new DOMException('Generation was cancelled.', 'AbortError')
+        const response = await sendOllamaMessageStream(model, messages as OllamaMessage[], (token) => {
+          sendToRenderer(sender, 'ollama:chat-stream:token', { requestId, token })
+        }, controller.signal)
+        if (!controller.signal.aborted) sendToRenderer(sender, 'ollama:chat-stream:done', { requestId, response })
       })
-
-      return
-    }
-
-    const controller = new AbortController()
-    const sender = event.sender
-
-    const handleSenderDestroyed = () => {
-      controller.abort()
-    }
-
-    sender.once('destroyed', handleSenderDestroyed)
-
-    activeOllamaStreams.set(streamKey, {
-      controller,
-      senderId: sender.id,
-    })
-
-    void (async () => {
-      try {
-        const response = await sendOllamaMessageStream(
-          model,
-          messages as OllamaMessage[],
-          (token) => {
-            sendToRenderer(sender, 'ollama:chat-stream:token', {
-              requestId,
-              token,
-            })
-          },
-          controller.signal,
-        )
-
-        if (!controller.signal.aborted) {
-          sendToRenderer(sender, 'ollama:chat-stream:done', {
-            requestId,
-            response,
-          })
-        }
-      } catch (error) {
-        if (controller.signal.aborted) {
-          sendToRenderer(sender, 'ollama:chat-stream:cancelled', {
-            requestId,
-          })
-        } else {
-          sendToRenderer(sender, 'ollama:chat-stream:error', {
-            requestId,
-            error:
-              error instanceof Error
-                ? error.message
-                : 'Ollama streaming request failed.',
-          })
-        }
-      } finally {
-        sender.removeListener('destroyed', handleSenderDestroyed)
-
-        const activeStream = activeOllamaStreams.get(streamKey)
-
-        if (activeStream?.controller === controller) {
-          activeOllamaStreams.delete(streamKey)
-        }
+    } catch (error) {
+      if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        sendToRenderer(sender, 'ollama:chat-stream:cancelled', { requestId })
+      } else {
+        sendToRenderer(sender, 'ollama:chat-stream:error', { requestId, error: error instanceof Error ? error.message : 'Ollama streaming request failed.' })
       }
-    })()
-  },
-)
-
-// Cancel a specific streaming Ollama request
-ipcMain.on(
-  'ollama:chat-cancel',
-  (event, requestId: unknown) => {
-    if (!isValidRequestId(requestId)) {
-      return
+    } finally {
+      sender.removeListener('destroyed', handleSenderDestroyed)
+      if (activeOllamaStreams.get(streamKey) === active) activeOllamaStreams.delete(streamKey)
     }
+  })()
+})
 
-    const streamKey = getStreamKey(event.sender.id, requestId)
-    const activeStream = activeOllamaStreams.get(streamKey)
-
-    if (activeStream) {
-      activeStream.controller.abort()
-    }
-  },
-)
+ipcMain.on('ollama:chat-cancel', (event, requestId: unknown) => {
+  try { assertAuthorizedMainFrame(event) } catch { return }
+  if (!isValidRequestId(requestId)) return
+  const stream = activeOllamaStreams.get(getStreamKey(event.sender.id, requestId))
+  stream?.controller.abort()
+})
 
 // Abort active streams when their renderer is destroyed
 app.on('web-contents-created', (_event, contents) => {
   contents.once('destroyed', () => {
-    for (const [streamKey, stream] of activeOllamaStreams.entries()) {
+    for (const stream of activeOllamaStreams.values()) {
       if (stream.senderId === contents.id) {
         stream.controller.abort()
-        activeOllamaStreams.delete(streamKey)
       }
+    }
+
+    if (activeCodexStream?.sender.id === contents.id) {
+      disposeCodexClient()
+    }
+    for (const task of activeAiderTasks.values()) {
+      if (task.sender.id === contents.id) task.process.kill()
     }
   })
 })
@@ -4472,4 +5882,9 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
     app.quit()
   }
+})
+
+app.on('before-quit', () => {
+  disposeCodexClient()
+  for (const task of activeAiderTasks.values()) task.process.kill()
 })

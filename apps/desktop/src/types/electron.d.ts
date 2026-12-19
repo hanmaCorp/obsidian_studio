@@ -277,6 +277,14 @@ declare global {
     content: string
   }
 
+  interface OllamaRunningModel {
+    name: string
+    model?: string
+    size?: number
+    size_vram?: number
+    expires_at?: string
+  }
+
   interface OllamaMessage {
     role: 'system' | 'user' | 'assistant'
     content: string
@@ -399,8 +407,43 @@ declare global {
     message: string
   }
 
+  interface ProjectContextWorkspaceOverview {
+    projectName: string | null
+    projectDescription: string | null
+    rootFiles: string[]
+    topLevelDirectories: string[]
+    manifests: Array<{
+      path: string
+      name: string | null
+      description: string | null
+      main: string | null
+      packageManager: string | null
+      scripts: Record<string, string>
+    }>
+    readmes: Array<{ path: string; excerpt: string }>
+    entryPointCandidates: Array<{ path: string; reason: string }>
+    capabilityFiles: string[]
+    capabilityGuides: Array<{ path: string; excerpt: string }>
+    capabilityDefinitions: Array<{
+      kind: 'skill' | 'agent' | 'tool' | 'instruction'
+      name: string
+      path: string
+      description: string | null
+      evidence: string
+    }>
+    mcpServers: Array<{
+      name: string
+      configPath: string
+      transport: string | null
+      command: string | null
+    }>
+    scannedFileCount: number
+    scanComplete: boolean
+  }
+
   interface ProjectContextPackage {
     workspaceRoot: string
+    workspaceOverview: ProjectContextWorkspaceOverview
     query: string
     generatedAt: number
     retrievalMethod: ProjectContextRetrievalMethod
@@ -416,9 +459,95 @@ declare global {
       symbolsIncluded: number
       memoriesIncluded: number
       sourceExcerptsIncluded: number
+      workspaceOverviewCharacters: number
       totalCharacters: number
       truncated: boolean
     }
+  }
+
+
+  interface CodexConnectionResult {
+    connected: boolean
+    authMethod: string | null
+  }
+
+  interface CodexThread {
+    id: string
+    cwd: string
+  }
+
+  interface CodexStreamDelta {
+    requestId: string
+    delta: string
+  }
+
+  interface CodexStreamDone {
+    requestId: string
+    response: string
+    threadId: string
+  }
+
+  interface CodexStreamError {
+    requestId: string | null
+    error: string
+  }
+
+  interface CodexConnectionLost {
+    error: string
+  }
+
+  interface AiderInstallResult {
+    installed: true
+    version: string | null
+    output: string
+  }
+
+  interface AiderActiveTaskSummary {
+    taskId: string
+    branch: string
+    worktreePath: string
+    startedAt: number
+  }
+
+  interface AiderStatus {
+    installed: boolean
+    version: string | null
+    ollamaConnected: boolean
+    model: string
+    activeTasks: AiderActiveTaskSummary[]
+  }
+
+  interface AiderTaskStartInput {
+    taskId: string
+    prompt: string
+  }
+
+  interface AiderTaskStartResult {
+    taskId: string
+    branch: string
+    worktreePath: string
+    model: string
+  }
+
+  interface AiderOutput {
+    taskId: string
+    text: string
+  }
+
+  interface AiderTaskComplete {
+    taskId: string
+    success: boolean
+    exitCode: number | null
+    signal: string | null
+    durationMs: number
+    output: string
+    worktreePath: string
+    branch: string
+  }
+
+  interface AiderTaskError {
+    taskId: string
+    error: string
   }
 
   interface Window {
@@ -525,6 +654,36 @@ declare global {
         goForward: () => Promise<void>
       }
 
+      aider: {
+        /** Install or update Aider using the managed user-level installer. */
+        install: () => Promise<AiderInstallResult>
+
+        /** Check Aider installation, Ollama connectivity, model and active tasks. */
+        getStatus: () => Promise<AiderStatus>
+
+        /** Start an isolated Aider task in its own Git worktree. */
+        startTask: (input: AiderTaskStartInput) => Promise<AiderTaskStartResult>
+
+        /** Cancel the specified running task owned by this window. */
+        cancelTask: (taskId: string) => Promise<{ cancelled: boolean }>
+
+        onOutput: (callback: (data: AiderOutput) => void) => () => void
+        onComplete: (callback: (data: AiderTaskComplete) => void) => () => void
+        onError: (callback: (data: AiderTaskError) => void) => () => void
+      }
+
+      codex: {
+        connect: () => Promise<CodexConnectionResult>
+        startReadOnlyThread: () => Promise<CodexThread>
+        sendStream: (requestId: string, message: string) => void
+        cancelStream: (requestId: string) => void
+        disconnect: () => Promise<{ connected: false }>
+        onStreamDelta: (callback: (data: CodexStreamDelta) => void) => () => void
+        onStreamDone: (callback: (data: CodexStreamDone) => void) => () => void
+        onStreamError: (callback: (data: CodexStreamError) => void) => () => void
+        onConnectionLost: (callback: (data: CodexConnectionLost) => void) => () => void
+      }
+
       ollama: {
         getStatus: () => Promise<{
           connected: boolean
@@ -533,6 +692,9 @@ declare global {
         }>
 
         getModels: () => Promise<OllamaModel[]>
+        getRunningModels: () => Promise<OllamaRunningModel[]>
+        switchModel: (model: string) => Promise<{ activeModel: string; unloadedModels: string[] }>
+        killAll: () => Promise<{ stopped: true; unloadedModels: string[] }>
 
         chat: (
           model: string,

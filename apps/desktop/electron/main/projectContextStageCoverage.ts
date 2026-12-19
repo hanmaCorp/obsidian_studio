@@ -78,6 +78,34 @@ export function getExecutionFlowFocusRanges(
   const hasSendMessageCase = lines.some((line) => /case\s*['"]sendMessage['"]\s*:/i.test(line))
 
   if (isNamedMessageHandler || isStreamEventListener || (isExtensionReceiver && hasSendMessageCase)) {
+    // For React effects, the enclosing callback contains both the nested
+    // handleMessage function and its add/removeEventListener lifecycle. Prefer
+    // that compact lifecycle range so retrieval keeps the handler declaration,
+    // all stream cases, listener registration, and cleanup together.
+    const listenerDeclarationIndex = lines.findIndex((line) =>
+      /^\s*(?:(?:const|let|var)\s+handleMessage\s*=|function\s+handleMessage\b)/i.test(line),
+    )
+    const listenerRegistrationIndex = lines.findIndex((line) =>
+      /addEventListener\s*\(\s*['"]message['"]\s*,\s*handleMessage\b/i.test(line),
+    )
+    const listenerCleanupIndex = lines.findIndex((line) =>
+      /removeEventListener\s*\(\s*['"]message['"]\s*,\s*handleMessage\b/i.test(line),
+    )
+
+    if (
+      isStreamEventListener &&
+      listenerDeclarationIndex >= 0 &&
+      listenerRegistrationIndex > listenerDeclarationIndex &&
+      listenerCleanupIndex > listenerRegistrationIndex
+    ) {
+      // Keep listener lifecycle evidence separate from the event cases. A
+      // single declaration-to-cleanup range also captures unrelated message
+      // handlers in the same switch, so retain only the registration and
+      // cleanup statements here.
+      addRange(listenerRegistrationIndex + 1, Math.min(lines.length, listenerRegistrationIndex + 4), 125)
+      addRange(listenerCleanupIndex + 1, Math.min(lines.length, listenerCleanupIndex + 5), 120)
+    }
+
     const target = isExtensionReceiver && hasSendMessageCase
       ? /case\s*['"]sendMessage['"]\s*:/i
       : /case\s*['"](?:streamStart|streamToken|streamEnd|streamError)['"]\s*:/i
