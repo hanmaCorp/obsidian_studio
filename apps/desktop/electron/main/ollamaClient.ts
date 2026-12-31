@@ -1,6 +1,9 @@
 
 const OLLAMA_BASE_URL = 'http://127.0.0.1:11434'
 const OLLAMA_TIMEOUT = 120000
+// Explicit context allocation prevents Ollama from choosing an undersized default.
+// The UI must still keep prompts within this budget.
+const OLLAMA_NUM_CTX = 16384
 
 export interface OllamaModel {
   name: string
@@ -152,6 +155,7 @@ export async function sendOllamaMessage(
     numPredict?: number
     keepAlive?: string
     jsonMode?: boolean
+    numCtx?: number
   },
 ): Promise<OllamaChatResponse> {
   if (!model.trim()) {
@@ -170,18 +174,15 @@ export async function sendOllamaMessage(
       stream: false,
       ...(requestOptions?.jsonMode ? { format: 'json' } : {}),
       keep_alive: requestOptions?.keepAlive ?? -1,
-      ...(requestOptions?.temperature !== undefined || requestOptions?.numPredict !== undefined
-        ? {
-            options: {
-              ...(requestOptions.temperature !== undefined
-                ? { temperature: requestOptions.temperature }
-                : {}),
-              ...(requestOptions.numPredict !== undefined
-                ? { num_predict: requestOptions.numPredict }
-                : {}),
-            },
-          }
-        : {}),
+      options: {
+        num_ctx: requestOptions?.numCtx ?? OLLAMA_NUM_CTX,
+        ...(requestOptions?.temperature !== undefined
+          ? { temperature: requestOptions.temperature }
+          : {}),
+        ...(requestOptions?.numPredict !== undefined
+          ? { num_predict: requestOptions.numPredict }
+          : {}),
+      },
     }),
   }, timeoutMs)
 }
@@ -239,6 +240,7 @@ export async function sendOllamaMessageStream(
         messages,
         stream: true,
         keep_alive: -1,
+        options: { num_ctx: OLLAMA_NUM_CTX },
       }),
       signal: controller.signal,
     })

@@ -1,12 +1,11 @@
 
 import type { ReactNode } from 'react'
-import { Box, Divider, IconButton, Stack, Typography } from '@mui/material'
+import { Box, Button, Divider, IconButton, Stack, Typography } from '@mui/material'
 import {
   ChevronDown,
   ChevronRight,
   FileCode2,
   Folder,
-  Plus,
   Search,
   Settings,
 } from 'lucide-react'
@@ -38,6 +37,8 @@ type ExplorerPanelProps = {
   activeFilePath: string | null
   onToggleDirectory: (entry: WorkspaceEntry) => void
   onOpenFile: (entry: WorkspaceEntry) => void
+  onSearchFiles: () => void
+  onOpenWorkspace: () => void
 }
 
 export default function ExplorerPanel({
@@ -52,6 +53,8 @@ export default function ExplorerPanel({
   activeFilePath,
   onToggleDirectory,
   onOpenFile,
+  onSearchFiles,
+  onOpenWorkspace,
 }: ExplorerPanelProps) {
   const renderEntries = (
     entries: WorkspaceEntry[],
@@ -67,6 +70,12 @@ export default function ExplorerPanel({
         <Box key={entry.path}>
           <Stack
             direction="row"
+            draggable={!isDirectory && entry.type === 'file'}
+            onDragStart={(event) => {
+              if (entry.type !== 'file') return
+              event.dataTransfer.setData('application/x-obsidian-workspace-file', entry.path)
+              event.dataTransfer.effectAllowed = 'copy'
+            }}
             onClick={() => {
               if (isDirectory) {
                 onToggleDirectory(entry)
@@ -175,19 +184,13 @@ export default function ExplorerPanel({
         <Stack direction="row">
           <IconButton
             size="small"
+            onClick={onSearchFiles}
             sx={{ color: colors.muted }}
             aria-label="Search files"
           >
             <Search size={16} />
           </IconButton>
 
-          <IconButton
-            size="small"
-            sx={{ color: colors.muted }}
-            aria-label="New file"
-          >
-            <Plus size={16} />
-          </IconButton>
         </Stack>
       </Stack>
 
@@ -256,64 +259,18 @@ export default function ExplorerPanel({
             )}
           </Box>
         ) : (
-          <Stack spacing={1.5} sx={{ pl: 3.5 }}>
-            <Stack
-              direction="row"
-              spacing={1}
-              sx={{ alignItems: 'center' }}
+          <Stack spacing={1} sx={{ px: 1.5, pt: 1 }}>
+            <Typography variant="body2" sx={{ color: colors.muted }}>
+              No workspace selected.
+            </Typography>
+            <Button
+              size="small"
+              variant="outlined"
+              onClick={onOpenWorkspace}
+              sx={{ alignSelf: 'flex-start', color: colors.gold, borderColor: colors.border, textTransform: 'none' }}
             >
-              <ChevronRight size={14} color={colors.muted} />
-              <Folder size={15} color={colors.gold} />
-              <Typography
-                variant="body2"
-                sx={{ color: colors.muted }}
-              >
-                src
-              </Typography>
-            </Stack>
-
-            <Stack
-              direction="row"
-              spacing={1}
-              sx={{ alignItems: 'center' }}
-            >
-              <ChevronRight size={14} color={colors.muted} />
-              <Folder size={15} color={colors.gold} />
-              <Typography
-                variant="body2"
-                sx={{ color: colors.muted }}
-              >
-                public
-              </Typography>
-            </Stack>
-
-            <Stack
-              direction="row"
-              spacing={1}
-              sx={{ alignItems: 'center' }}
-            >
-              <FileCode2 size={15} color="#78a9d6" />
-              <Typography
-                variant="body2"
-                sx={{ color: colors.muted }}
-              >
-                package.json
-              </Typography>
-            </Stack>
-
-            <Stack
-              direction="row"
-              spacing={1}
-              sx={{ alignItems: 'center' }}
-            >
-              <FileCode2 size={15} color="#78a9d6" />
-              <Typography
-                variant="body2"
-                sx={{ color: colors.muted }}
-              >
-                README.md
-              </Typography>
-            </Stack>
+              Select Workspace
+            </Button>
           </Stack>
         )}
       </Stack>

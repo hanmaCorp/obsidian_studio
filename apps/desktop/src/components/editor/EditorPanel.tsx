@@ -2,6 +2,7 @@ import Editor from '@monaco-editor/react'
 import { Box, Button, IconButton, Stack, Typography } from '@mui/material'
 import {
   FileCode2,
+  Columns2,
   FolderOpen,
   Save,
   Sparkles,
@@ -46,6 +47,10 @@ type EditorPanelProps = {
   onSaveFile: () => void
   onContentChange: (path: string, content: string) => void
   onOpenProject: () => void
+  paneNumber: number
+  paneCount: number
+  onDropFile: (path: string) => void
+  onSplitPane: () => void
 }
 
 function getEditorLanguage(filePath: string | null): string {
@@ -107,9 +112,19 @@ export default function EditorPanel({
   onSaveFile,
   onContentChange,
   onOpenProject,
+  paneNumber,
+  paneCount,
+  onDropFile,
+  onSplitPane,
 }: EditorPanelProps) {
   return (
     <Box
+      onDragOver={(event) => event.preventDefault()}
+      onDrop={(event) => {
+        event.preventDefault()
+        const path = event.dataTransfer.getData('application/x-obsidian-workspace-file')
+        if (path) onDropFile(path)
+      }}
       sx={{
         flex: 1,
         minWidth: 0,
@@ -210,7 +225,7 @@ export default function EditorPanel({
             })
           ) : (
             <Typography variant="body2" sx={{ color: colors.muted }}>
-              {workspacePath ? workspaceName : 'Welcome'}
+              {workspacePath ? `${workspaceName} · Editor ${paneNumber}` : 'Welcome'}
             </Typography>
           )}
         </Stack>
@@ -220,6 +235,11 @@ export default function EditorPanel({
           spacing={1.5}
           sx={{ alignItems: 'center' }}
         >
+          {paneCount < 3 && (
+            <IconButton size="small" aria-label="Split editor to the right" onClick={onSplitPane} sx={{ color: colors.muted }}>
+              <Columns2 size={15} />
+            </IconButton>
+          )}
           <Typography
             variant="caption"
             sx={{ color: isDirty ? colors.gold : colors.muted }}
@@ -335,7 +355,7 @@ export default function EditorPanel({
             <Typography variant="h5" sx={{ fontWeight: 600 }}>
               {workspacePath
                 ? 'Workspace selected.'
-                : 'Your workspace awaits.'}
+                : 'No workspace selected.'}
             </Typography>
 
             <Typography
@@ -344,7 +364,7 @@ export default function EditorPanel({
             >
               {workspacePath
                 ? 'Select a file in Explorer to open it here.'
-                : 'Open a project or start building something new.'}
+                : 'Select a workspace to get started.'}
             </Typography>
 
             <Button
@@ -363,7 +383,7 @@ export default function EditorPanel({
                 },
               }}
             >
-              {workspacePath ? 'Change Project' : 'Open Project'}
+              {workspacePath ? 'Change Workspace' : 'Select Workspace'}
             </Button>
           </Stack>
         )}

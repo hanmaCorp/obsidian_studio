@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101114">
+  <meta name="description" content="Obsidian Studio is an interactive AI coding workspace that brings a code editor, repository-aware chat, local and cloud models, and approval-based file and terminal actions together.">
+  <title>Obsidian Studio — Build with intelligence</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #101114;
+      --panel: #17191d;
+      --panel-soft: #1d2025;
+      --ink: #f4f1e9;
+      --muted: #a7a8aa;
+      --gold: #d5ad5a;
+      --gold-bright: #f0c96e;
+      --line: rgba(255,255,255,.1);
+      --cyan: #75d7cc;
+      --radius: 22px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { margin: 0; background: var(--bg); color: var(--ink); line-height: 1.6; }
+    a { color: inherit; }
+    .wrap { width: min(1160px, calc(100% - 40px)); margin-inline: auto; }
+    .topbar { height: 74px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); }
+    .brand { display: inline-flex; align-items: center; gap: 12px; font-size: .9rem; font-weight: 800; letter-spacing: .11em; text-decoration: none; }
+    .brand-mark { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 11px; background: var(--gold); color: #15130e; font-size: 1.1rem; letter-spacing: 0; }
+    .top-links { display: flex; gap: 24px; align-items: center; color: var(--muted); font-size: .85rem; }
+    .top-links a { text-decoration: none; }
+    .top-links a:hover { color: var(--gold-bright); }
+    .button { display: inline-flex; justify-content: center; align-items: center; gap: 9px; padding: 11px 17px; border: 1px solid rgba(213,173,90,.55); border-radius: 12px; background: var(--gold); color: #17130a; font-weight: 750; text-decoration: none; transition: transform .18s ease, background .18s ease; }
+    .button:hover { transform: translateY(-2px); background: var(--gold-bright); }
+    .button.secondary { color: var(--ink); background: transparent; border-color: var(--line); }
+    .hero { display: grid; grid-template-columns: .9fr 1.1fr; gap: 54px; align-items: center; padding-block: 76px 68px; }
+    .eyebrow { display: inline-flex; align-items: center; gap: 9px; color: var(--gold-bright); font-size: .74rem; font-weight: 800; letter-spacing: .15em; text-transform: uppercase; }
+    .eyebrow::before { content: ""; width: 24px; height: 1px; background: currentColor; }
+    h1 { max-width: 620px; margin: 20px 0 18px; font-size: clamp(2.8rem, 6vw, 5.2rem); letter-spacing: -.065em; line-height: .99; }
+    h1 span { color: var(--gold); }
+    .hero-copy { max-width: 570px; color: #c0c0bf; font-size: 1.05rem; }
+    .hero-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+    .hero-note { margin-top: 17px; color: var(--muted); font-size: .79rem; }
+    .hero-visual { position: relative; }
+    .hero-visual::before { content: ""; position: absolute; inset: -24px 12% 10% -7%; border-radius: 50%; background: radial-gradient(ellipse, rgba(213,173,90,.16), transparent 68%); filter: blur(16px); }
+    .hero-frame { position: relative; padding: 8px; border: 1px solid rgba(213,173,90,.27); border-radius: 20px; background: rgba(26,27,29,.8); box-shadow: 0 28px 80px rgba(0,0,0,.42); transform: rotate(1deg); }
+    .hero-frame img { display: block; width: 100%; height: auto; border-radius: 13px; }
+    .float-tag { position: absolute; right: -20px; bottom: 24px; padding: 11px 15px; border: 1px solid var(--line); border-radius: 13px; background: #1a1b1e; box-shadow: 0 12px 32px #0008; color: var(--cyan); font-size: .78rem; font-weight: 700; }
+    .stats { display: grid; grid-template-columns: repeat(3,1fr); border: 1px solid var(--line); border-radius: 17px; background: linear-gradient(120deg,#191a1d,#141518); }
+    .stat { padding: 20px 24px; }
+    .stat + .stat { border-left: 1px solid var(--line); }
+    .stat strong { display: block; font-size: 1rem; }
+    .stat span { color: var(--muted); font-size: .8rem; }
+    section { padding-block: 76px; }
+    .section-head { max-width: 680px; margin-bottom: 30px; }
+    .section-head h2 { margin: 10px 0; font-size: clamp(1.9rem, 4vw, 3rem); line-height: 1.1; letter-spacing: -.045em; }
+    .section-head p { margin: 0; color: var(--muted); }
+    .features { display: grid; grid-template-columns: repeat(3,1fr); gap: 14px; }
+    .feature { min-height: 190px; padding: 24px; border: 1px solid var(--line); border-radius: var(--radius); background: linear-gradient(145deg,#1b1d21,#151619); }
+    .feature-icon { display: grid; place-items: center; width: 40px; height: 40px; margin-bottom: 17px; border-radius: 12px; background: rgba(213,173,90,.12); color: var(--gold-bright); font-size: 1.1rem; }
+    .feature h3 { margin: 0 0 8px; font-size: 1rem; }
+    .feature p { margin: 0; color: var(--muted); font-size: .88rem; }
+    .workflow { display: grid; grid-template-columns: .8fr 1.2fr; gap: 42px; align-items: start; }
+    .workflow-intro { position: sticky; top: 30px; }
+    .workflow-intro p { color: var(--muted); }
+    .steps { display: grid; gap: 12px; }
+    .step { display: grid; grid-template-columns: 42px 1fr; gap: 16px; padding: 19px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); }
+    .step-num { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: rgba(213,173,90,.13); color: var(--gold-bright); font-weight: 800; }
+    .step h3 { margin: 1px 0 5px; font-size: .98rem; }
+    .step p { margin: 0; color: var(--muted); font-size: .87rem; }
+    .gallery-section { border-block: 1px solid var(--line); background: #131417; }
+    .gallery { display: grid; grid-template-columns: repeat(12,1fr); gap: 15px; }
+    .shot { grid-column: span 4; margin: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 17px; background: var(--panel); }
+    .shot.wide { grid-column: span 8; }
+    .shot img { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; background: #0a0b0c; }
+    .shot figcaption { padding: 13px 15px 15px; }
+    .shot figcaption strong { display: block; font-size: .87rem; }
+    .shot figcaption span { color: var(--muted); font-size: .77rem; }
+    .overview { display: grid; grid-template-columns: 1fr 1fr; gap: 34px; align-items: start; }
+    .overview-card { padding: 28px; border: 1px solid var(--line); border-radius: var(--radius); background: linear-gradient(145deg,#1a1c20,#141518); }
+    .overview-card h3 { margin: 0 0 12px; }
+    .overview-card p { color: #b8b8b7; }
+    .overview-card p:last-child { margin-bottom: 0; }
+    .pill-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+    .pill { padding: 7px 10px; border: 1px solid var(--line); border-radius: 999px; color: #d2d0cb; font-size: .76rem; }
+    .cta { padding: 42px; border: 1px solid rgba(213,173,90,.27); border-radius: 24px; background: radial-gradient(ellipse at 85% 20%,rgba(213,173,90,.12),transparent 40%),#191a1d; text-align: center; }
+    .cta h2 { margin: 0 0 10px; font-size: clamp(1.8rem,4vw,2.7rem); letter-spacing: -.04em; }
+    .cta p { margin: 0 auto 22px; max-width: 620px; color: var(--muted); }
+    footer { display: flex; justify-content: space-between; gap: 15px; padding-block: 27px; border-top: 1px solid var(--line); color: var(--muted); font-size: .78rem; }
+    footer a { color: var(--gold-bright); text-decoration: none; }
+    @media (max-width: 780px) {
+      .hero, .workflow, .overview { grid-template-columns: 1fr; }
+      .hero { gap: 34px; padding-top: 54px; }
+      .workflow-intro { position: static; }
+      .features { grid-template-columns: repeat(2,1fr); }
+      .shot, .shot.wide { grid-column: span 6; }
+      .top-links a:not(.button) { display: none; }
+    }
+    @media (max-width: 520px) {
+      .wrap { width: min(100% - 28px,1160px); }
+      .topbar { height: 64px; }
+      .hero { padding-block: 42px; }
+      .features, .stats { grid-template-columns: 1fr; }
+      .stat + .stat { border-left: 0; border-top: 1px solid var(--line); }
+      .shot, .shot.wide { grid-column: span 12; }
+      .cta { padding: 30px 20px; }
+      footer { flex-direction: column; }
+    }
+    @media (prefers-reduced-motion: reduce) { *,*::before,*::after { scroll-behavior: auto !important; transition: none !important; } }
+  </style>
+</head>
+<body>
+  <header class="wrap topbar">
+    <a class="brand" href="#top" aria-label="Obsidian Studio home"><span class="brand-mark">O</span> OBSIDIAN STUDIO</a>
+    <nav class="top-links" aria-label="Main navigation">
+      <a href="#features">What it does</a>
+      <a href="#workflow">Workflow</a>
+      <a href="#screenshots">Screenshots</a>
+      <a class="button secondary" href="https://github.com/hanmaCorp/obsidian_studio" target="_blank" rel="noreferrer">View repository ↗</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section class="wrap hero">
+      <div>
+        <div class="eyebrow">Your workspace, with an AI team</div>
+        <h1>Build with <span>intelligence.</span></h1>
+        <p class="hero-copy">Obsidian Studio brings an interactive AI chat, a practical code editor, and a real terminal into one focused desktop workspace. Work with local models, cloud assistance, or both, while keeping the project in view.</p>
+        <div class="hero-actions">
+          <a class="button" href="#screenshots">Explore the workspace <span aria-hidden="true">↓</span></a>
+          <a class="button secondary" href="https://github.com/hanmaCorp/obsidian_studio" target="_blank" rel="noreferrer">See the project on GitHub ↗</a>
+        </div>
+        <p class="hero-note">Ask about your code, inspect a proposed change, and decide what reaches your files.</p>
+      </div>
+      <div class="hero-visual">
+        <div class="hero-frame"><img src="images/01-homepage.png" alt="Obsidian Studio desktop workspace with explorer, editor, assistant and terminal"></div>
+        <div class="float-tag">✦ Local + cloud AI in one workspace</div>
+      </div>
+    </section>
+
+    <div class="wrap stats" aria-label="Workspace highlights">
+      <div class="stat"><strong>Chat that understands your project</strong><span>Ask questions and get relevant file context.</span></div>
+      <div class="stat"><strong>Code changes you can inspect</strong><span>Review a diff before applying a proposal.</span></div>
+      <div class="stat"><strong>A terminal beside your code</strong><span>See commands and their output in the workspace.</span></div>
+    </div>
+
+    <section class="wrap" id="features">
+      <div class="section-head">
+        <div class="eyebrow">One connected workspace</div>
+        <h2>From a question to a running result.</h2>
+        <p>Obsidian Studio helps you move between understanding a repository, making a change, and trying it out without losing the thread.</p>
+      </div>
+      <div class="features">
+        <article class="feature"><div class="feature-icon">⌕</div><h3>Find files and code</h3><p>Search file names and text across the selected workspace, then open the matching file in the editor.</p></article>
+        <article class="feature"><div class="feature-icon">⌘</div><h3>Ask with project context</h3><p>Use repository inventory and focused file context to help the assistant answer questions about your code.</p></article>
+        <article class="feature"><div class="feature-icon">✎</div><h3>Edit in a real workspace</h3><p>Browse folders, work with open files, and keep the editor and assistant available side by side.</p></article>
+        <article class="feature"><div class="feature-icon">◉</div><h3>Choose your AI</h3><p>Use a local Ollama model for local assistance or connect cloud GPT for another perspective.</p></article>
+        <article class="feature"><div class="feature-icon">✓</div><h3>Review before applying</h3><p>File proposals are staged for review. Inspect the before-and-after diff and approve the change yourself.</p></article>
+        <article class="feature"><div class="feature-icon">➜</div><h3>Run with visibility</h3><p>Terminal commands are shown for review and require your approval before the app runs them.</p></article>
+      </div>
+    </section>
+
+    <section class="wrap workflow" id="workflow">
+      <div class="workflow-intro">
+        <div class="eyebrow">A clear path through the work</div>
+        <h2>Understand. Review. Run.</h2>
+        <p>The assistant can help prepare work, while the user stays in control of applying code and running commands.</p>
+      </div>
+      <div class="steps">
+        <article class="step"><span class="step-num">01</span><div><h3>Choose a workspace and explore</h3><p>Open a project folder, browse its files, and use the search bar to find a filename or a phrase in the code.</p></div></article>
+        <article class="step"><span class="step-num">02</span><div><h3>Ask the local or cloud assistant</h3><p>Describe what you want to understand or build. The assistant can use project context and respond in the chat.</p></div></article>
+        <article class="step"><span class="step-num">03</span><div><h3>Inspect the proposed files</h3><p>When a file change is proposed, review the file list and before-and-after diff. Approve or discard the staged proposal.</p></div></article>
+        <article class="step"><span class="step-num">04</span><div><h3>Approve a command and check the result</h3><p>Review a terminal command separately, approve it to run, then see the output in the integrated terminal.</p></div></article>
+      </div>
+    </section>
+
+    <section class="gallery-section" id="screenshots">
+      <div class="wrap">
+        <div class="section-head">
+          <div class="eyebrow">A visual walkthrough</div>
+          <h2>See the workspace in action.</h2>
+          <p>These screenshots follow a small game request from repository exploration through code review and execution.</p>
+        </div>
+        <div class="gallery">
+          <figure class="shot wide"><img src="images/01-homepage.png" alt="Obsidian Studio home workspace showing its main panels" loading="lazy"><figcaption><strong>01 · The workspace</strong><span>Explorer, editor, assistant and terminal are brought together.</span></figcaption></figure>
+          <figure class="shot"><img src="images/02-repository-examination.png" alt="Assistant examining project files and repository context" loading="lazy"><figcaption><strong>02 · Repository examination</strong><span>Ask questions with project files in reach.</span></figcaption></figure>
+          <figure class="shot"><img src="images/03-workspace-editor.png" alt="Code open in the Obsidian Studio editor" loading="lazy"><figcaption><strong>03 · Workspace editor</strong><span>Inspect and work with a project file.</span></figcaption></figure>
+          <figure class="shot"><img src="images/04-safe-agent-modes.png" alt="Assistant controls for local and cloud agent modes" loading="lazy"><figcaption><strong>04 · Assistant modes</strong><span>Choose between local and cloud assistance.</span></figcaption></figure>
+          <figure class="shot"><img src="images/05-theme-switch.png" alt="Obsidian Studio showing its alternate theme" loading="lazy"><figcaption><strong>05 · Personalize the view</strong><span>Switch the workspace theme.</span></figcaption></figure>
+          <figure class="shot wide"><img src="images/06-game-request-and-streamed-code.png" alt="A game request in chat with generated code appearing in the conversation" loading="lazy"><figcaption><strong>06 · Describe what to build</strong><span>Chat guides the request and shows the generated work.</span></figcaption></figure>
+          <figure class="shot"><img src="images/07-staged-file-proposal.png" alt="A staged file proposal waiting for the user's review" loading="lazy"><figcaption><strong>07 · Staged proposal</strong><span>Proposed files wait for your decision.</span></figcaption></figure>
+          <figure class="shot"><img src="images/08-before-after-diff.png" alt="Before and after code diff for a proposed change" loading="lazy"><figcaption><strong>08 · Review the diff</strong><span>See what will change before applying it.</span></figcaption></figure>
+          <figure class="shot"><img src="images/09-terminal-approval.png" alt="Terminal command approval with command details" loading="lazy"><figcaption><strong>09 · Approve a run</strong><span>Review the command before it reaches the terminal.</span></figcaption></figure>
+          <figure class="shot"><img src="images/10-game-created-and-run.png" alt="The created game open and running from the workspace" loading="lazy"><figcaption><strong>10 · Created and running</strong><span>Try the result after the approved steps.</span></figcaption></figure>
+          <figure class="shot wide"><img src="images/11-gameplay.png" alt="Gameplay screen from the small game made in Obsidian Studio" loading="lazy"><figcaption><strong>11 · Play the result</strong><span>From a chat request to a playable project.</span></figcaption></figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap" id="about">
+      <div class="section-head">
+        <div class="eyebrow">Project overview</div>
+        <h2>A coding workspace built around collaboration and control.</h2>
+      </div>
+      <div class="overview">
+        <article class="overview-card">
+          <h3>What Obsidian Studio is</h3>
+          <p>Obsidian Studio is an interactive desktop coding assistant. It combines a project explorer, code editor, repository search, AI chat and integrated terminal in a single interface, so a developer can ask about a codebase and continue working in that same project.</p>
+          <p>Its assistant experience supports both local language models through Ollama and cloud GPT. The two options let a user choose the model that fits the task and the resources available.</p>
+        </article>
+        <article class="overview-card">
+          <h3>How it handles changes</h3>
+          <p>AI-generated file changes are presented as staged proposals. The user can inspect the proposed file manifest and a before-and-after diff, then approve applying the change or discard it. Terminal actions follow a separate approval step, and the integrated terminal shows the command output.</p>
+          <p>This makes the workflow easy to follow: ask, inspect, decide, then run and check the result.</p>
+          <div class="pill-list"><span class="pill">Interactive AI chat</span><span class="pill">Local + cloud models</span><span class="pill">Repository search</span><span class="pill">Code editor</span><span class="pill">Diff review</span><span class="pill">Approval-based terminal</span></div>
+        </article>
+      </div>
+    </section>
+
+    <section class="wrap">
+      <div class="cta">
+        <div class="eyebrow">Explore the project</div>
+        <h2>Bring your project and start a conversation.</h2>
+        <p>Browse the source, see how the workspace fits together, and follow the project as it grows.</p>
+        <a class="button" href="https://github.com/hanmaCorp/obsidian_studio" target="_blank" rel="noreferrer">Open Obsidian Studio on GitHub ↗</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <span>© <span id="year">2026</span> Obsidian Studio</span>
+    <span>Made for focused, human-guided coding.</span>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+  <script>document.getElementById('year').textContent = new Date().getFullYear();</script>
+</body>
+</html>

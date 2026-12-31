@@ -4,7 +4,10 @@ import type { ContextPlan, RawContextPlan } from './plannerTypes.js'
 
 const CONTEXT_PLANNER_MODEL = 'gemma4:e4b'
 const CONTEXT_PLANNER_TIMEOUT_MS = 15_000
-const CONTEXT_PLANNER_ENABLED = process.env.OBSIDIAN_CONTEXT_PLANNER !== '0'
+// Keep normal local retrieval tool-first and avoid making Gemma wait on a
+// second Gemma inference before it can inspect the repository. Enable the
+// optional model-assisted query expansion explicitly when desired.
+const CONTEXT_PLANNER_ENABLED = process.env.OBSIDIAN_CONTEXT_PLANNER === '1'
 const MAX_TERMS = 5
 const MAX_TERM_LENGTH = 64
 

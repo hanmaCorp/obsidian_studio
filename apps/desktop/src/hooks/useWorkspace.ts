@@ -29,7 +29,7 @@ export default function useWorkspace() {
   const isSaving = activeTab?.isSaving ?? false
   const saveStatus = activeTab?.saveStatus ?? ''
 
-  const handleOpenProject = useCallback(async () => {
+  const handleOpenProject = useCallback(async (): Promise<string | null> => {
     const hasUnsavedChanges = openTabs.some(
       (tab) => tab.content !== tab.savedContent,
     )
@@ -40,14 +40,14 @@ export default function useWorkspace() {
         'You have unsaved changes. Discard them and open another workspace?',
       )
     ) {
-      return
+      return null
     }
 
     try {
       const selectedPath =
         await window.electronAPI.workspace.openDirectory()
 
-      if (!selectedPath) return
+      if (!selectedPath) return null
 
       setWorkspacePath(selectedPath)
       setWorkspaceEntries([])
@@ -63,6 +63,7 @@ export default function useWorkspace() {
 
       setWorkspaceEntries(entries)
       setDirectoryEntries({ '': entries })
+      return selectedPath
     } catch (error) {
       console.error('Failed to open workspace:', error)
       setWorkspaceError(
@@ -70,6 +71,7 @@ export default function useWorkspace() {
           ? error.message
           : 'Unable to open this workspace.',
       )
+      return null
     }
   }, [openTabs])
 
@@ -138,11 +140,14 @@ export default function useWorkspace() {
     [openTabs],
   )
 
-  const handleSaveFile = useCallback(async () => {
-    if (!activeTab || !isDirty || activeTab.isSaving) return
+  const handleSaveFile = useCallback(async (requestedPath?: string) => {
+    const tabToSave = requestedPath
+      ? openTabs.find((tab) => tab.path === requestedPath)
+      : activeTab
+    if (!tabToSave || tabToSave.content === tabToSave.savedContent || tabToSave.isSaving) return
 
-    const pathToSave = activeTab.path
-    const contentToSave = activeTab.content
+    const pathToSave = tabToSave.path
+    const contentToSave = tabToSave.content
 
     setOpenTabs((current) =>
       current.map((tab) =>
@@ -194,12 +199,12 @@ export default function useWorkspace() {
         ),
       )
     }
-  }, [activeTab, isDirty])
+  }, [activeTab, openTabs])
 
   const handleCloseTab = useCallback(
     (path: string) => {
       const tabToClose = openTabs.find((tab) => tab.path === path)
-      if (!tabToClose) return
+      if (!tabToClose) return false
 
       if (
         tabToClose.content !== tabToClose.savedContent &&
@@ -207,7 +212,7 @@ export default function useWorkspace() {
           `Discard unsaved changes to ${path.split(/[\\/]/).pop()}?`,
         )
       ) {
-        return
+        return false
       }
 
       const tabIndex = openTabs.findIndex((tab) => tab.path === path)
@@ -225,6 +230,7 @@ export default function useWorkspace() {
 
         setActiveFilePath(nextTab?.path ?? null)
       }
+      return true
     },
     [openTabs, activeFilePath],
   )

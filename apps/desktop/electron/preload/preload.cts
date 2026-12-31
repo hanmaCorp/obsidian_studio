@@ -2,6 +2,44 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
 
+
+interface RepositoryKnowledgeFile {
+  path: string
+  sizeBytes: number
+  modifiedAt: number
+  sha256: string
+}
+
+interface RepositoryKnowledgeManifest {
+  schemaVersion: number
+  workspaceId: string
+  workspaceRoot: string
+  scannedAt: number
+  complete: boolean
+  files: RepositoryKnowledgeFile[]
+  directories: string[]
+  changedPaths: string[]
+  deletedPaths: string[]
+  summary: {
+    filesScanned: number
+    directoriesScanned: number
+    totalBytes: number
+    skippedDirectories: number
+    skippedFiles: number
+    changedFiles: number
+    deletedFiles: number
+  }
+}
+
+interface RepositoryKnowledgeScanResult {
+  workspaceId: string
+  storageRoot: string
+  contextDirectory: string
+  manifest: RepositoryKnowledgeManifest
+  changedFiles: RepositoryKnowledgeFile[]
+  deletedPaths: string[]
+}
+
 interface ChatGPTViewBounds {
   x: number
   y: number
@@ -12,6 +50,73 @@ interface ChatGPTViewBounds {
 interface ChatGPTViewResult {
   visible: boolean
 }
+
+interface AiderInstallResult {
+  installed: true
+  version: string | null
+  output: string
+}
+
+interface AiderStatus {
+  installed: boolean
+  version: string | null
+  ollamaConnected: boolean
+  model: string
+  activeTasks: Array<{ taskId: string; branch: string; worktreePath: string; startedAt: number }>
+}
+
+interface AiderTaskStartInput {
+  taskId: string
+  prompt: string
+}
+
+interface AiderTaskStartResult {
+  taskId: string
+  branch: string
+  worktreePath: string
+  model: string
+}
+
+interface AiderOutput {
+  taskId: string
+  text: string
+}
+
+interface AiderTaskComplete {
+  taskId: string
+  success: boolean
+  exitCode: number | null
+  signal: string | null
+  durationMs: number
+  output: string
+  worktreePath: string
+  branch: string
+}
+
+interface AiderTaskError {
+  taskId: string
+  error: string
+}
+
+interface WorkspaceSearchResult {
+  query: string
+  matches: Array<{ path: string; line: number; content: string; contentTruncated: boolean }>
+  filesScanned: number
+  complete: boolean
+  omittedMatches: number
+  notice: string | null
+}
+interface WorkspacePathSearchResult {
+  query: string
+  matches: Array<{ path: string; name: string; type: 'file' | 'directory' }>
+  directoriesScanned: number
+  complete: boolean
+  notice: string | null
+}
+
+interface TerminalSession { sessionId: string; shell: string; cwd: string }
+interface TerminalData { sessionId: string; data: string }
+interface TerminalExit { sessionId: string; exitCode: number; signal?: number }
 
 
 interface CodexConnectionResult {
@@ -41,55 +146,6 @@ interface CodexStreamError {
 }
 
 interface CodexConnectionLost {
-  error: string
-}
-
-interface AiderTaskStatus {
-  taskId: string
-  branch: string
-  worktreePath: string
-  startedAt: number
-}
-
-interface AiderInstallResult {
-  installed: true
-  version: string | null
-  output: string
-}
-
-interface AiderStatus {
-  installed: boolean
-  version: string | null
-  ollamaConnected: boolean
-  model: string
-  activeTasks: AiderTaskStatus[]
-}
-
-interface AiderTaskStartResult {
-  taskId: string
-  branch: string
-  worktreePath: string
-  model: string
-}
-
-interface AiderOutput {
-  taskId: string
-  text: string
-}
-
-interface AiderTaskComplete {
-  taskId: string
-  success: boolean
-  exitCode: number | null
-  signal: NodeJS.Signals | null
-  durationMs: number
-  output: string
-  worktreePath: string
-  branch: string
-}
-
-interface AiderTaskError {
-  taskId: string
   error: string
 }
 
@@ -411,6 +467,23 @@ interface ProjectTestRunResult {
 }
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  terminal: {
+    create: (cols: number, rows: number): Promise<TerminalSession> => ipcRenderer.invoke('terminal:create', { cols, rows }),
+    write: (sessionId: string, data: string): Promise<void> => ipcRenderer.invoke('terminal:write', sessionId, data),
+    resize: (sessionId: string, cols: number, rows: number): Promise<void> => ipcRenderer.invoke('terminal:resize', sessionId, cols, rows),
+    close: (sessionId: string): Promise<void> => ipcRenderer.invoke('terminal:close', sessionId),
+    onData: (callback: (event: TerminalData) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: TerminalData) => callback(data)
+      ipcRenderer.on('terminal:data', listener)
+      return () => ipcRenderer.removeListener('terminal:data', listener)
+    },
+    onExit: (callback: (event: TerminalExit) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: TerminalExit) => callback(data)
+      ipcRenderer.on('terminal:exit', listener)
+      return () => ipcRenderer.removeListener('terminal:exit', listener)
+    },
+  },
+
   platform: process.platform,
 
   app: {
@@ -438,6 +511,32 @@ contextBridge.exposeInMainWorld('electronAPI', {
       content: string
     }> => ipcRenderer.invoke('workspace:read-file', relativePath),
 
+    search: (query: string, maxMatches = 100): Promise<WorkspaceSearchResult> =>
+      ipcRenderer.invoke('workspace:search', { query, maxMatches }),
+
+    findPaths: (query: string, maxMatches = 60): Promise<WorkspacePathSearchResult> =>
+      ipcRenderer.invoke('workspace:find-paths', { query, maxMatches }),
+
+    // Read an exact, host-numbered line range from the selected workspace.
+    // The main process validates the path and performs the actual filesystem read.
+    readFileRange: (
+      relativePath: string,
+      startLine: number,
+      endLine: number,
+    ): Promise<{
+      path: string
+      sizeBytes: number
+      totalLines: number
+      startLine: number
+      endLine: number
+      content: string
+    }> => ipcRenderer.invoke(
+      'workspace:read-file-range',
+      relativePath,
+      startLine,
+      endLine,
+    ),
+
     saveFile: (
       relativePath: string,
       content: string,
@@ -445,6 +544,35 @@ contextBridge.exposeInMainWorld('electronAPI', {
       path: string
       bytesWritten: number
     }> => ipcRenderer.invoke('workspace:save-file', relativePath, content),
+  },
+
+  repositoryKnowledge: {
+    getLocation: (): Promise<{
+      workspaceRoot: string
+      workspaceId: string
+      storageRoot: string
+      contextDirectory: string
+    }> => ipcRenderer.invoke('repository-knowledge:get-location'),
+
+    scanInventory: (): Promise<RepositoryKnowledgeScanResult> =>
+      ipcRenderer.invoke('repository-knowledge:scan-inventory'),
+
+    writeDocument: (relativeName: string, content: string): Promise<{
+      path: string
+      bytesWritten: number
+    }> => ipcRenderer.invoke(
+      'repository-knowledge:write-document',
+      relativeName,
+      content,
+    ),
+
+    readDocument: (relativeName: string): Promise<{
+      path: string
+      content: string
+    }> => ipcRenderer.invoke(
+      'repository-knowledge:read-document',
+      relativeName,
+    ),
   },
 
   handoff: {
@@ -565,42 +693,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('chatgpt:go-forward'),
   },
 
-  aider: {
-    /** Install or update Aider using the managed user-level installer. */
-    install: (): Promise<AiderInstallResult> =>
-      ipcRenderer.invoke('aider:install'),
-
-    /** Check Aider installation, Ollama connectivity, model and active tasks. */
-    getStatus: (): Promise<AiderStatus> =>
-      ipcRenderer.invoke('aider:get-status'),
-
-    /** Start an isolated Aider task in its own Git worktree. */
-    startTask: (input: { taskId: string; prompt: string }): Promise<AiderTaskStartResult> =>
-      ipcRenderer.invoke('aider:start-task', input),
-
-    /** Cancel the specified running task owned by this window. */
-    cancelTask: (taskId: string): Promise<{ cancelled: boolean }> =>
-      ipcRenderer.invoke('aider:cancel-task', taskId),
-
-    onOutput: (callback: (data: AiderOutput) => void): (() => void) => {
-      const listener = (_event: Electron.IpcRendererEvent, data: AiderOutput) => callback(data)
-      ipcRenderer.on('aider:output', listener)
-      return () => ipcRenderer.removeListener('aider:output', listener)
-    },
-
-    onComplete: (callback: (data: AiderTaskComplete) => void): (() => void) => {
-      const listener = (_event: Electron.IpcRendererEvent, data: AiderTaskComplete) => callback(data)
-      ipcRenderer.on('aider:complete', listener)
-      return () => ipcRenderer.removeListener('aider:complete', listener)
-    },
-
-    onError: (callback: (data: AiderTaskError) => void): (() => void) => {
-      const listener = (_event: Electron.IpcRendererEvent, data: AiderTaskError) => callback(data)
-      ipcRenderer.on('aider:error', listener)
-      return () => ipcRenderer.removeListener('aider:error', listener)
-    },
-  },
-
   codex: {
     connect: (): Promise<CodexConnectionResult> =>
       ipcRenderer.invoke('codex:connect'),
@@ -641,6 +733,38 @@ contextBridge.exposeInMainWorld('electronAPI', {
       const listener = (_event: Electron.IpcRendererEvent, data: CodexConnectionLost) => callback(data)
       ipcRenderer.on('codex:connection-lost', listener)
       return () => ipcRenderer.removeListener('codex:connection-lost', listener)
+    },
+  },
+
+  aider: {
+    install: (): Promise<AiderInstallResult> =>
+      ipcRenderer.invoke('aider:install'),
+
+    getStatus: (): Promise<AiderStatus> =>
+      ipcRenderer.invoke('aider:get-status'),
+
+    startTask: (input: AiderTaskStartInput): Promise<AiderTaskStartResult> =>
+      ipcRenderer.invoke('aider:start-task', input),
+
+    cancelTask: (taskId: string): Promise<{ cancelled: boolean }> =>
+      ipcRenderer.invoke('aider:cancel-task', taskId),
+
+    onOutput: (callback: (data: AiderOutput) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: AiderOutput) => callback(data)
+      ipcRenderer.on('aider:output', listener)
+      return () => ipcRenderer.removeListener('aider:output', listener)
+    },
+
+    onComplete: (callback: (data: AiderTaskComplete) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: AiderTaskComplete) => callback(data)
+      ipcRenderer.on('aider:complete', listener)
+      return () => ipcRenderer.removeListener('aider:complete', listener)
+    },
+
+    onError: (callback: (data: AiderTaskError) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: AiderTaskError) => callback(data)
+      ipcRenderer.on('aider:error', listener)
+      return () => ipcRenderer.removeListener('aider:error', listener)
     },
   },
 

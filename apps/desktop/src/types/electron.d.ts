@@ -554,6 +554,15 @@ declare global {
     electronAPI: {
       platform: string
 
+      terminal: {
+        create: (cols: number, rows: number) => Promise<{ sessionId: string; shell: string; cwd: string }>
+        write: (sessionId: string, data: string) => Promise<void>
+        resize: (sessionId: string, cols: number, rows: number) => Promise<void>
+        close: (sessionId: string) => Promise<void>
+        onData: (callback: (event: { sessionId: string; data: string }) => void) => () => void
+        onExit: (callback: (event: { sessionId: string; exitCode: number; signal?: number }) => void) => () => void
+      }
+
       app: {
         getName: () => string
       }
@@ -575,6 +584,42 @@ declare global {
           relativePath: string,
         ) => Promise<{
           path: string
+          content: string
+        }>
+
+        /** Search selected-workspace text without executing a shell command. */
+        search: (
+          query: string,
+          maxMatches?: number,
+        ) => Promise<{
+          query: string
+          matches: Array<{ path: string; line: number; content: string; contentTruncated: boolean }>
+          filesScanned: number
+          complete: boolean
+          omittedMatches: number
+          notice: string | null
+        }>
+
+        /** Find paths by file/folder name without reading file contents. */
+        findPaths: (query: string, maxMatches?: number) => Promise<{
+          query: string
+          matches: Array<{ path: string; name: string; type: 'file' | 'directory' }>
+          directoriesScanned: number
+          complete: boolean
+          notice: string | null
+        }>
+
+        /** Read host-numbered lines directly from the selected workspace. */
+        readFileRange: (
+          relativePath: string,
+          startLine: number,
+          endLine: number,
+        ) => Promise<{
+          path: string
+          sizeBytes: number
+          totalLines: number
+          startLine: number
+          endLine: number
           content: string
         }>
 

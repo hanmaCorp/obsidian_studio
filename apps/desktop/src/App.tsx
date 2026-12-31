@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   Alert,
   Box,
   Button,
   Chip,
+  Collapse,
   Dialog,
   DialogActions,
   DialogContent,
@@ -20,6 +21,7 @@ import {
   Typography,
 } from '@mui/material'
 import { createTheme, ThemeProvider } from '@mui/material/styles'
+import { Search } from 'lucide-react'
 import AssistantPanel from './components/assistant/AssistantPanel'
 import ExplorerPanel from './components/explorer/ExplorerPanel'
 import EditorPanel from './components/editor/EditorPanel'
@@ -30,6 +32,8 @@ import './App.css'
 
 type ThemeMode = 'dark' | 'light'
 type AssistantMode = 'ollama' | 'chatgpt'
+type EditorPaneState = { id: string; paths: string[]; activePath: string | null; width: number }
+type EditorPaneResize = { leftPaneId: string; rightPaneId: string; startX: number; parentWidth: number; leftWidth: number; rightWidth: number }
 type PanelPosition = { x: number; y: number }
 type ResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
 type PanelResizeState = {
@@ -402,15 +406,36 @@ const CHATGPT_RESIZE_DIRECTIONS: ResizeDirection[] = [
 
 function App() {
   const [theme, setTheme] = useState<ThemeMode>('dark')
+  const [toolsPaneOpen, setToolsPaneOpen] = useState(false)
+  const [terminalOpen, setTerminalOpen] = useState(false)
+  const [globalSearchQuery, setGlobalSearchQuery] = useState('')
+  const [globalSearchScope, setGlobalSearchScope] = useState<'all' | 'paths'>('all')
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false)
+  const [globalSearchBusy, setGlobalSearchBusy] = useState(false)
+  const [globalSearchResults, setGlobalSearchResults] = useState<{
+    paths: Array<{ path: string; name: string; type: 'file' | 'directory' }>
+    content: Array<{ path: string; line: number; content: string; contentTruncated: boolean }>
+  }>({ paths: [], content: [] })
+  const globalSearchRef = useRef<HTMLInputElement | null>(null)
+  const searchFromExplorerRef = useRef(false)
+  const [approvedTerminalCommand, setApprovedTerminalCommand] = useState<string | null>(null)
+  const [toolActivity, setToolActivity] = useState<string[]>([])
+  const [ollamaToolStatus, setOllamaToolStatus] = useState('Checking…')
+  const [editorPanes, setEditorPanes] = useState<EditorPaneState[]>([
+    { id: 'editor-pane-1', paths: [], activePath: null, width: 100 },
+  ])
+  const [focusedEditorPaneId, setFocusedEditorPaneId] = useState('editor-pane-1')
+  const editorPaneResizeRef = useRef<EditorPaneResize | null>(null)
   const [message, setMessage] = useState('')
   const [assistantMode, setAssistantMode] = useState<AssistantMode>('ollama')
   const [handoffOpen, setHandoffOpen] = useState(false)
   const [handoffJson, setHandoffJson] = useState(HANDOFF_EXAMPLE)
   const [handoffBusy, setHandoffBusy] = useState(false)
+  const handoffApplyInFlightRef = useRef(false)
   const [handoffError, setHandoffError] = useState('')
   const [handoffNotice, setHandoffNotice] = useState('')
   const [stagedPackage, setStagedPackage] = useState<StagedPackageView | null>(null)
-  const [handoffConfirmOpen, setHandoffConfirmOpen] = useState(false)
+  const pendingGPTTerminalAfterApplyRef = useRef<(() => void) | null>(null)
   const [handoffApplyResult, setHandoffApplyResult] = useState<HandoffApplyResult | null>(null)
   const [backupManagerOpen, setBackupManagerOpen] = useState(false)
   const [backupPackages, setBackupPackages] = useState<HandoffBackupSummary[]>([])
@@ -499,12 +524,6 @@ function App() {
     workspaceError,
     activeFilePath,
     openTabs,
-    fileContent,
-    isDirty,
-    fileLoading,
-    fileError,
-    isSaving,
-    saveStatus,
     setActiveFilePath,
     setOpenTabs,
     handleOpenProject,
@@ -514,6 +533,72 @@ function App() {
     toggleDirectory,
     refreshWorkspace,
   } = useWorkspace()
+
+  const openProjectInApp = async () => {
+    const openedPath = await handleOpenProject()
+    if (!openedPath) return
+    setEditorPanes([{ id: 'editor-pane-1', paths: [], activePath: null, width: 100 }])
+    setFocusedEditorPaneId('editor-pane-1')
+  }
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.key === '`') {
+        event.preventDefault()
+        setTerminalOpen((value) => !value)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  const openFileInPane = async (entry: { name: string; type: 'directory' | 'file' | 'other'; path: string }, paneId = focusedEditorPaneId) => {
+    if (entry.type !== 'file') return
+    await handleOpenFile(entry)
+    setEditorPanes((current) => current.map((pane) => pane.id === paneId
+      ? { ...pane, paths: pane.paths.includes(entry.path) ? pane.paths : [...pane.paths, entry.path], activePath: entry.path }
+      : pane))
+    setActiveFilePath(entry.path)
+    setFocusedEditorPaneId(paneId)
+  }
+
+  const closeEditorTab = (path: string, paneId: string) => {
+    if (!handleCloseTab(path)) return
+    setEditorPanes((current) => current.map((pane) => {
+      if (pane.id !== paneId) return { ...pane, paths: pane.paths.filter((item) => item !== path) }
+      const paths = pane.paths.filter((item) => item !== path)
+      return { ...pane, paths, activePath: pane.activePath === path ? (paths[0] ?? null) : pane.activePath }
+    }))
+  }
+
+  const addEditorSplit = (paneId: string) => {
+    if (editorPanes.length >= 3) return
+    const newPaneId = `editor-pane-${Date.now()}`
+    setFocusedEditorPaneId(newPaneId)
+    setEditorPanes((current) => {
+      if (current.length >= 3) return current
+      const source = current.find((pane) => pane.id === paneId)
+      const width = 100 / (current.length + 1)
+      return [
+        ...current.map((pane) => ({ ...pane, width })),
+        { id: newPaneId, paths: source?.activePath ? [source.activePath] : [], activePath: source?.activePath ?? null, width },
+      ]
+    })
+  }
+
+  const resizeEditorSplit = (event: ReactPointerEvent<HTMLDivElement>, leftPane: EditorPaneState, rightPane: EditorPaneState) => {
+    const parentWidth = event.currentTarget.parentElement?.getBoundingClientRect().width ?? 0
+    if (!parentWidth) return
+    event.preventDefault()
+    editorPaneResizeRef.current = {
+      leftPaneId: leftPane.id,
+      rightPaneId: rightPane.id,
+      startX: event.clientX,
+      parentWidth,
+      leftWidth: leftPane.width,
+      rightWidth: rightPane.width,
+    }
+  }
 
   const dark = theme === 'dark'
   const hasUnsavedTabs = openTabs.some((tab) => tab.content !== tab.savedContent)
@@ -538,6 +623,80 @@ function App() {
       : null,
     [selectedDiffFile],
   )
+
+  useEffect(() => {
+    let cancelled = false
+    void window.electronAPI.ollama.getStatus().then((status) => {
+      if (cancelled) return
+      setOllamaToolStatus(status.connected ? 'Ready' : 'Unavailable')
+    }).catch(() => {
+      if (!cancelled) setOllamaToolStatus('Unavailable')
+    })
+    return () => { cancelled = true }
+  }, [])
+
+  useEffect(() => {
+    const handlePointerMove = (event: PointerEvent) => {
+      const resize = editorPaneResizeRef.current
+      if (!resize) return
+      const delta = ((event.clientX - resize.startX) / resize.parentWidth) * 100
+      const pairWidth = resize.leftWidth + resize.rightWidth
+      const leftWidth = Math.max(20, Math.min(pairWidth - 20, resize.leftWidth + delta))
+      const rightWidth = pairWidth - leftWidth
+      setEditorPanes((current) => current.map((pane) =>
+        pane.id === resize.leftPaneId
+          ? { ...pane, width: leftWidth }
+          : pane.id === resize.rightPaneId
+            ? { ...pane, width: rightWidth }
+            : pane,
+      ))
+    }
+    const handlePointerUp = () => { editorPaneResizeRef.current = null }
+    window.addEventListener('pointermove', handlePointerMove)
+    window.addEventListener('pointerup', handlePointerUp)
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('pointerup', handlePointerUp)
+    }
+  }, [])
+
+  const recordToolActivity = useCallback((description: string) => {
+    setToolActivity((current) => [`${new Date().toLocaleTimeString()} · ${description}`, ...current].slice(0, 12))
+  }, [])
+  const handleTerminalCommandHandled = useCallback(() => setApprovedTerminalCommand(null), [])
+
+  useEffect(() => {
+    const query = globalSearchQuery.trim()
+    if (!globalSearchOpen || !workspacePath || query.length < 1) return
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      setGlobalSearchBusy(true)
+      try {
+        const [pathResults, contentResults] = await Promise.all([
+          window.electronAPI.workspace.findPaths(query, 40),
+          globalSearchScope === 'all' && query.length >= 2
+            ? window.electronAPI.workspace.search(query, 40)
+            : Promise.resolve({ matches: [] as Array<{ path: string; line: number; content: string; contentTruncated: boolean }> }),
+        ])
+        if (!cancelled) setGlobalSearchResults({ paths: pathResults.matches, content: contentResults.matches })
+      } catch (error) {
+        if (!cancelled) {
+          setGlobalSearchResults({ paths: [], content: [] })
+          recordToolActivity(`Workspace search failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      } finally {
+        if (!cancelled) setGlobalSearchBusy(false)
+      }
+    }, 280)
+    return () => { cancelled = true; window.clearTimeout(timer) }
+  }, [globalSearchQuery, globalSearchOpen, globalSearchScope, workspacePath, recordToolActivity])
+
+  const focusWorkspaceSearch = (scope: 'all' | 'paths' = 'all') => {
+    searchFromExplorerRef.current = true
+    setGlobalSearchScope(scope)
+    setGlobalSearchOpen(true)
+    requestAnimationFrame(() => globalSearchRef.current?.focus())
+  }
   const reviewedDiffCount = diffPreview?.files.filter((file) => reviewedDiffFiles.has(file.path)).length ?? 0
   const allDiffFilesReviewed = Boolean(
     diffPreview && diffPreview.files.length > 0 && reviewedDiffCount === diffPreview.files.length,
@@ -745,9 +904,35 @@ function App() {
     }
   }
 
+  const handleStageGPTProposal = useCallback(async (proposal: HandoffPackageInput, afterApply?: () => void) => {
+    if (!workspacePath) throw new Error('Select a workspace before staging GPT changes.')
+    if (handoffBusy) throw new Error('Another file review is already being prepared. Wait for it to finish.')
+    if (stagedPackage) {
+      setHandoffOpen(true)
+      throw new Error('A proposal is already awaiting review. Review, apply, or discard it before staging another proposal.')
+    }
+    setHandoffBusy(true)
+    setHandoffError('')
+    setHandoffNotice('')
+    setHandoffApplyResult(null)
+    try {
+      const result = await window.electronAPI.handoff.stage(proposal)
+      if (!result.id) throw new Error('The staging service returned an invalid package identifier.')
+      setStagedPackage(result)
+      setReviewedDiffFiles(new Set())
+      setHandoffJson(JSON.stringify(proposal, null, 2))
+      setHandoffNotice('GPT proposal staged successfully. No workspace files were changed.')
+      pendingGPTTerminalAfterApplyRef.current = afterApply ?? null
+      setHandoffOpen(true)
+    } finally {
+      setHandoffBusy(false)
+    }
+  }, [handoffBusy, stagedPackage, workspacePath])
+
   const handleOpenDiffPreview = async () => {
     if (!stagedPackage || handoffBusy || diffPreviewLoading) return
 
+    setHandoffOpen(false)
     setDiffPreviewOpen(true)
     setDiffPreviewLoading(true)
     setDiffPreviewError('')
@@ -791,6 +976,7 @@ function App() {
     try {
       const result = await window.electronAPI.handoff.discard(stagedPackage.id)
       setStagedPackage(null)
+      pendingGPTTerminalAfterApplyRef.current = null
       setReviewedDiffFiles(new Set())
       setDiffPreview(null)
       setDiffPreviewOpen(false)
@@ -809,9 +995,9 @@ function App() {
   }
 
   const handleApplyHandoff = async () => {
-    if (!stagedPackage || handoffBusy || hasUnsavedTabs) return
+    if (!stagedPackage || handoffBusy || handoffApplyInFlightRef.current || hasUnsavedTabs) return
 
-    setHandoffConfirmOpen(false)
+    handoffApplyInFlightRef.current = true
     setHandoffBusy(true)
     setHandoffError('')
     setHandoffNotice('')
@@ -833,6 +1019,9 @@ function App() {
       await refreshWorkspace()
 
       setHandoffNotice(`Successfully applied ${result.filesApplied} file(s).`)
+      const afterApply = pendingGPTTerminalAfterApplyRef.current
+      pendingGPTTerminalAfterApplyRef.current = null
+      afterApply?.()
     } catch (error) {
       setHandoffError(
         error instanceof Error
@@ -840,6 +1029,7 @@ function App() {
           : 'Unable to apply the staged package. The package remains available for review.',
       )
     } finally {
+      handoffApplyInFlightRef.current = false
       setHandoffBusy(false)
     }
   }
@@ -1501,16 +1691,75 @@ function App() {
         {/* Assistant mode selector */}
         <Box
           sx={{
-            height: 46,
             minHeight: 46,
             display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'flex-end',
-            px: 2,
+            flexDirection: 'column',
+            alignItems: 'stretch',
+            px: 1.5,
             borderBottom: `1px solid ${colors.border}`,
             bgcolor: colors.panel,
           }}
         >
+          <Box sx={{ minHeight: 45, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
+          <Box sx={{ flex: 1, minWidth: 120, maxWidth: 620, mx: 'auto', position: 'relative' }}>
+            <Search size={14} color={colors.muted} style={{ position: 'absolute', zIndex: 1, left: 10, top: 10, pointerEvents: 'none' }} />
+            <TextField
+              inputRef={globalSearchRef}
+              size="small"
+              fullWidth
+              value={globalSearchQuery}
+              placeholder={globalSearchScope === 'paths' ? 'Find files and folders…' : 'Search files and contents…'}
+              onFocus={() => {
+                if (!searchFromExplorerRef.current) setGlobalSearchScope('all')
+                searchFromExplorerRef.current = false
+                setGlobalSearchOpen(true)
+              }}
+              onChange={(event) => { setGlobalSearchQuery(event.target.value); setGlobalSearchOpen(true) }}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') setGlobalSearchOpen(false)
+                if (event.key === 'Enter') {
+                  const firstPath = globalSearchResults.paths.find((item) => item.type === 'file')
+                  const firstContent = globalSearchResults.content[0]
+                  const path = firstPath?.path ?? firstContent?.path
+                  if (path) {
+                    void openFileInPane({ name: path.split(/[\\/]/).pop() ?? path, type: 'file', path })
+                    setGlobalSearchOpen(false)
+                  }
+                }
+              }}
+              sx={{ '& .MuiOutlinedInput-root': { height: 34, bgcolor: colors.panelAlt, color: colors.text, fontSize: 12, '& fieldset': { borderColor: colors.border }, '&:hover fieldset': { borderColor: colors.gold } }, '& input': { pl: 3.5 } }}
+            />
+            {globalSearchOpen && globalSearchQuery.trim() && (
+              <Paper elevation={12} sx={{ position: 'absolute', zIndex: 1400, top: 38, left: 0, right: 0, maxHeight: 390, overflowY: 'auto', bgcolor: colors.panel, border: `1px solid ${colors.border}` }}>
+                {globalSearchBusy && <Typography variant="caption" sx={{ display: 'block', p: 1, color: colors.muted }}>Searching workspace…</Typography>}
+                {!globalSearchBusy && globalSearchResults.paths.length === 0 && globalSearchResults.content.length === 0 && <Typography variant="caption" sx={{ display: 'block', p: 1, color: colors.muted }}>No matching files or content.</Typography>}
+                {globalSearchResults.paths.length > 0 && <>
+                  <Typography variant="caption" sx={{ display: 'block', px: 1, pt: 0.8, color: colors.gold, fontWeight: 700 }}>FILES AND FOLDERS</Typography>
+                  <List dense disablePadding>{globalSearchResults.paths.slice(0, 12).map((item) => (
+                    <ListItemButton key={`path-${item.path}`} onClick={() => {
+                      if (item.type === 'file') void openFileInPane({ ...item, type: 'file' })
+                      else void toggleDirectory({ ...item, type: 'directory' })
+                      setGlobalSearchOpen(false)
+                    }} sx={{ py: 0.45 }}>
+                      <Stack sx={{ minWidth: 0 }}><Typography variant="body2" noWrap sx={{ fontSize: 11 }}>{item.path}</Typography><Typography variant="caption" sx={{ fontSize: 9, color: colors.muted }}>{item.type}</Typography></Stack>
+                    </ListItemButton>
+                  ))}</List>
+                </>}
+                {globalSearchResults.content.length > 0 && <>
+                  <Typography variant="caption" sx={{ display: 'block', px: 1, pt: 0.8, color: colors.gold, fontWeight: 700 }}>MATCHING CONTENT</Typography>
+                  <List dense disablePadding>{globalSearchResults.content.slice(0, 12).map((item) => (
+                    <ListItemButton key={`content-${item.path}-${item.line}`} onClick={() => {
+                      void openFileInPane({ name: item.path.split(/[\\/]/).pop() ?? item.path, type: 'file', path: item.path })
+                      setGlobalSearchOpen(false)
+                    }} sx={{ py: 0.45 }}>
+                      <Stack sx={{ minWidth: 0 }}><Typography variant="body2" noWrap sx={{ fontSize: 10.5 }}>{`${item.path}:${item.line}`}</Typography><Typography variant="caption" noWrap sx={{ fontSize: 9, color: colors.muted }}>{item.content}</Typography></Stack>
+                    </ListItemButton>
+                  ))}</List>
+                </>}
+              </Paper>
+            )}
+          </Box>
+          <Stack direction="row" sx={{ alignItems: 'center', flexShrink: 0 }}>
           <Typography
             sx={{
               mr: 1.25,
@@ -1555,6 +1804,38 @@ function App() {
             <ToggleButton value="ollama">Ollama</ToggleButton>
             <ToggleButton value="chatgpt">ChatGPT</ToggleButton>
           </ToggleButtonGroup>
+          <Button
+            size="small"
+            variant="outlined"
+            onClick={() => setToolsPaneOpen((open) => !open)}
+            sx={{ ml: 1, height: 32, px: 1.3, borderColor: colors.border, color: colors.gold, fontSize: 12, textTransform: 'none' }}
+          >
+            {toolsPaneOpen ? 'Hide tools' : 'Tools & Activity'}
+          </Button>
+          </Stack>
+          </Box>
+          <Collapse in={toolsPaneOpen} timeout="auto" unmountOnExit>
+            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1, pb: 1.25 }}>
+              <Paper variant="outlined" sx={{ p: 1, bgcolor: colors.panelAlt, borderColor: colors.border }}>
+                <Stack direction="row" spacing={1.5} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                  <Typography variant="caption" sx={{ color: colors.muted, fontWeight: 700 }}>TOOLS</Typography>
+                  <Chip size="small" label={`Workspace search · ${workspacePath ? 'Ready' : 'Select workspace'}`} />
+                  <Chip size="small" label={`Exact file reads · ${workspacePath ? 'Ready' : 'Select workspace'}`} />
+                  <Chip size="small" label={`Ollama · ${ollamaToolStatus}`} />
+                  <Chip size="small" label={`Terminal · ${workspacePath ? 'PTY ready · approval required' : 'Select workspace'}`} />
+                  <Button size="small" onClick={() => setTerminalOpen(true)} sx={{ color: colors.gold, textTransform: 'none' }}>Open terminal</Button>
+                </Stack>
+                {toolActivity.length > 0 && (
+                  <Stack spacing={0.35} sx={{ mt: 0.9 }}>
+                    {toolActivity.slice(0, 4).map((activity, index) => (
+                      <Typography key={`${index}-${activity}`} variant="caption" sx={{ color: colors.muted, overflowWrap: 'anywhere' }}>
+                        {activity}
+                      </Typography>
+                    ))}
+                  </Stack>
+                )}
+              </Paper>
+              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 0.7 }}>
           <Button
             size="small"
             variant="outlined"
@@ -1711,6 +1992,9 @@ function App() {
           >
             Project Memory
           </Button>
+              </Box>
+            </Box>
+          </Collapse>
         </Box>
 
         {/* Main workspace */}
@@ -1726,8 +2010,10 @@ function App() {
             directoryEntries={directoryEntries}
             loadingDirectories={loadingDirectories}
             activeFilePath={activeFilePath}
+            onOpenWorkspace={() => void openProjectInApp()}
             onToggleDirectory={(entry) => void toggleDirectory(entry)}
-            onOpenFile={(entry) => void handleOpenFile(entry)}
+            onOpenFile={(entry) => void openFileInPane(entry)}
+            onSearchFiles={() => focusWorkspaceSearch('paths')}
           />
 
           {/* Editor area */}
@@ -1739,47 +2025,84 @@ function App() {
               flexDirection: 'column',
             }}
           >
-            <EditorPanel
-              colors={colors}
-              dark={dark}
-              workspaceName={workspaceName}
-              workspacePath={workspacePath}
-              openTabs={openTabs}
-              activeFilePath={activeFilePath}
-              isDirty={isDirty}
-              isSaving={isSaving}
-              saveStatus={saveStatus}
-              fileLoading={fileLoading}
-              fileError={fileError}
-              fileContent={fileContent}
-              onSelectTab={setActiveFilePath}
-              onCloseTab={handleCloseTab}
-              onSaveFile={() => void handleSaveFile()}
-              onContentChange={(path, content) =>
-                setOpenTabs((current) =>
-                  current.map((tab) =>
-                    tab.path === path
-                      ? { ...tab, content, saveStatus: '' }
-                      : tab,
-                  ),
+            <Box sx={{ flex: 1, minHeight: 0, display: 'flex', overflowX: 'auto' }}>
+              {editorPanes.map((pane, index) => {
+                const paneTabs = openTabs.filter((tab) => pane.paths.includes(tab.path))
+                const paneActiveTab = paneTabs.find((tab) => tab.path === pane.activePath) ?? null
+                return (
+                  <Fragment key={pane.id}>
+                    {index > 0 && (
+                      <Box
+                        onPointerDown={(event) => resizeEditorSplit(event, editorPanes[index - 1], pane)}
+                        sx={{ width: 6, flexShrink: 0, cursor: 'col-resize', bgcolor: colors.border, '&:hover': { bgcolor: colors.gold } }}
+                      />
+                    )}
+                    <Box
+                      onMouseDown={() => setFocusedEditorPaneId(pane.id)}
+                      sx={{ flex: `${pane.width} 1 0`, minWidth: 240, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+                    >
+                      <EditorPanel
+                        colors={colors}
+                        dark={dark}
+                        workspaceName={workspaceName}
+                        workspacePath={workspacePath}
+                        openTabs={paneTabs}
+                        activeFilePath={pane.activePath}
+                        isDirty={Boolean(paneActiveTab && paneActiveTab.content !== paneActiveTab.savedContent)}
+                        isSaving={paneActiveTab?.isSaving ?? false}
+                        saveStatus={paneActiveTab?.saveStatus ?? ''}
+                        fileLoading={paneActiveTab?.isLoading ?? false}
+                        fileError={paneActiveTab?.error ?? null}
+                        fileContent={paneActiveTab?.content ?? null}
+                        paneNumber={index + 1}
+                        paneCount={editorPanes.length}
+                        onSelectTab={(path) => {
+                          setEditorPanes((current) => current.map((item) => item.id === pane.id ? { ...item, activePath: path } : item))
+                          setActiveFilePath(path)
+                          setFocusedEditorPaneId(pane.id)
+                        }}
+                        onCloseTab={(path) => closeEditorTab(path, pane.id)}
+                        onSaveFile={() => {
+                          if (pane.activePath) void handleSaveFile(pane.activePath)
+                        }}
+                        onContentChange={(path, content) => setOpenTabs((current) => current.map((tab) =>
+                          tab.path === path ? { ...tab, content, saveStatus: '' } : tab,
+                        ))}
+                        onOpenProject={() => void openProjectInApp()}
+                        onDropFile={(path) => void openFileInPane({ name: path.split(/[\\/]/).pop() ?? path, type: 'file', path }, pane.id)}
+                        onSplitPane={() => addEditorSplit(pane.id)}
+                      />
+                    </Box>
+                  </Fragment>
                 )
-              }
-              onOpenProject={() => void handleOpenProject()}
-            />
+              })}
+            </Box>
 
             {/* Bottom panel */}
-            <TerminalPanel colors={colors} />
+            <TerminalPanel
+              colors={colors}
+              workspacePath={workspacePath}
+              open={terminalOpen}
+              onToggle={() => setTerminalOpen((value) => !value)}
+              onActivity={recordToolActivity}
+              pendingCommand={approvedTerminalCommand ? { command: approvedTerminalCommand, cwd: workspacePath ?? '' } : null}
+              onCommandHandled={handleTerminalCommandHandled}
+            />
           </Box>
 
-          {assistantMode === 'ollama' && (
-            <AssistantPanel
-              colors={colors}
-              dark={dark}
-              message={message}
-              onMessageChange={setMessage}
-              onSend={() => setMessage('')}
-            />
-          )}
+          <AssistantPanel
+            colors={colors}
+            dark={dark}
+            visible={assistantMode === 'ollama'}
+            message={message}
+            onMessageChange={setMessage}
+            onSend={() => setMessage('')}
+            onToolActivity={recordToolActivity}
+            workspacePath={workspacePath}
+            activeFilePath={activeFilePath}
+            onApproveTerminalCommand={(command) => { setApprovedTerminalCommand(command); setTerminalOpen(true); recordToolActivity(`User approved terminal command: ${command}`) }}
+            onStageGPTProposal={handleStageGPTProposal}
+          />
         </Box>
 
         <Dialog
@@ -2201,6 +2524,7 @@ function App() {
           }}
           fullWidth
           maxWidth="md"
+          sx={{ zIndex: 1600 }}
           slotProps={{
             paper: {
               sx: {
@@ -2492,7 +2816,7 @@ function App() {
             </Button>
             <Button
               variant="contained"
-              onClick={() => setHandoffConfirmOpen(true)}
+              onClick={() => void handleApplyHandoff()}
               disabled={!stagedPackage || !workspacePath || handoffBusy || hasUnsavedTabs || !allDiffFilesReviewed}
               sx={{
                 bgcolor: colors.gold,
@@ -2500,16 +2824,20 @@ function App() {
                 '&:hover': { bgcolor: colors.goldHover },
               }}
             >
-              Apply Reviewed Changes…
+              Approve & Apply
             </Button>
           </DialogActions>
         </Dialog>
 
         <Dialog
           open={diffPreviewOpen}
-          onClose={() => setDiffPreviewOpen(false)}
+          onClose={() => {
+            setDiffPreviewOpen(false)
+            if (stagedPackage) setHandoffOpen(true)
+          }}
           fullWidth
           maxWidth="xl"
+          sx={{ zIndex: 1700 }}
           slotProps={{
             paper: {
               sx: {
@@ -2854,96 +3182,23 @@ function App() {
             )}
           </DialogContent>
           <DialogActions sx={{ px: 3, py: 1.5, borderTop: `1px solid ${colors.border}`, gap: 1 }}>
-            <Button onClick={() => setDiffPreviewOpen(false)} sx={{ color: colors.muted, mr: 'auto' }}>
+            <Button onClick={() => {
+              setDiffPreviewOpen(false)
+              if (stagedPackage) setHandoffOpen(true)
+            }} sx={{ color: colors.muted, mr: 'auto' }}>
               Close Preview
             </Button>
             <Button
               variant="contained"
               onClick={() => {
-                setDiffPreviewOpen(false)
-                setHandoffConfirmOpen(true)
+                void handleApplyHandoff()
               }}
               disabled={!diffPreview || !stagedPackage || handoffBusy || hasUnsavedTabs || diffPreviewLoading || !allDiffFilesReviewed}
               sx={{ bgcolor: colors.gold, color: '#090909', '&:hover': { bgcolor: colors.goldHover } }}
             >
               {allDiffFilesReviewed
-                ? 'Continue to Approval…'
+                ? 'Approve & Apply'
                 : `Review all files first (${Math.max(0, (diffPreview?.files.length ?? 0) - reviewedDiffCount)} remaining)`}
-            </Button>
-          </DialogActions>
-        </Dialog>
-
-        <Dialog
-          open={handoffConfirmOpen}
-          onClose={() => {
-            if (!handoffBusy) setHandoffConfirmOpen(false)
-          }}
-          maxWidth="xs"
-          fullWidth
-          slotProps={{
-            paper: {
-              sx: {
-                bgcolor: colors.panel,
-                color: colors.text,
-                border: `1px solid ${colors.border}`,
-                backgroundImage: 'none',
-              },
-            },
-          }}
-        >
-          <DialogTitle sx={{ fontSize: 16, fontWeight: 750 }}>
-            Approve and apply changes?
-          </DialogTitle>
-          <DialogContent>
-            <Alert severity="warning" sx={{ mb: 1.5 }}>
-              This is the approval step. Obsidian Studio will now write the staged files into your workspace.
-            </Alert>
-            {stagedPackage && (
-              <>
-                <Typography sx={{ fontSize: 13, fontWeight: 700 }}>
-                  {stagedPackage.title}
-                </Typography>
-                <Typography sx={{ color: colors.muted, fontSize: 12, mt: 0.5 }}>
-                  {stagedPackage.files.length} file(s) will be applied to {workspaceName}.
-                </Typography>
-                <Box
-                  component="code"
-                  sx={{
-                    display: 'block',
-                    mt: 1,
-                    p: 1,
-                    borderRadius: 1,
-                    bgcolor: colors.background,
-                    color: colors.muted,
-                    fontFamily: '"JetBrains Mono", Consolas, monospace',
-                    fontSize: 10,
-                    overflowWrap: 'anywhere',
-                    userSelect: 'text',
-                  }}
-                >
-                  {workspacePath}
-                </Box>
-              </>
-            )}
-            <Typography sx={{ color: colors.muted, fontSize: 11, mt: 1.5 }}>
-              Existing files will be backed up first. If validation detects a changed file or workspace, application will stop and report a conflict.
-            </Typography>
-          </DialogContent>
-          <DialogActions sx={{ px: 3, py: 1.5, borderTop: `1px solid ${colors.border}` }}>
-            <Button
-              onClick={() => setHandoffConfirmOpen(false)}
-              disabled={handoffBusy}
-              sx={{ color: colors.muted }}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="contained"
-              color="warning"
-              onClick={() => void handleApplyHandoff()}
-              disabled={!stagedPackage || handoffBusy || hasUnsavedTabs}
-            >
-              {handoffBusy ? 'Applying…' : 'Approve & Apply'}
             </Button>
           </DialogActions>
         </Dialog>

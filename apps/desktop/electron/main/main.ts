@@ -2,7 +2,9 @@
 import { app, BrowserWindow, WebContentsView, dialog, ipcMain } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
+import * as pty from 'node-pty'
 import { builtinModules } from 'node:module'
+import { watch as watchFileSystem, type FSWatcher } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import * as ts from 'typescript'
@@ -44,9 +46,19 @@ const __dirname = path.dirname(__filename)
 const isDev = !app.isPackaged
 
 let workspaceRoot: string | null = null
+let workspacePathIndex: {
+  workspaceRoot: string
+  indexedAt: number
+  paths: Array<{ path: string; name: string; type: 'file' | 'directory' }>
+  directoriesScanned: number
+  complete: boolean
+  notice: string | null
+} | null = null
+let workspacePathIndexWatcher: FSWatcher | null = null
 let mainWindow: BrowserWindow | null = null
 let chatgptView: WebContentsView | null = null
 let chatgptLoaded = false
+const terminalSessions = new Map<string, { process: pty.IPty; owner: number; workspace: string }>()
 
 const CHATGPT_URL = 'https://chatgpt.com/'
 const CHATGPT_PARTITION = 'persist:obsidian-chatgpt'
@@ -59,6 +71,30 @@ interface WorkspaceEntry {
   name: string
   type: 'directory' | 'file' | 'other'
   path: string
+}
+
+interface WorkspaceSearchMatch {
+  path: string
+  line: number
+  content: string
+  contentTruncated: boolean
+}
+
+interface WorkspaceSearchResult {
+  query: string
+  matches: WorkspaceSearchMatch[]
+  filesScanned: number
+  complete: boolean
+  omittedMatches: number
+  notice: string | null
+}
+
+interface WorkspacePathSearchResult {
+  query: string
+  matches: Array<{ path: string; name: string; type: 'file' | 'directory' }>
+  directoriesScanned: number
+  complete: boolean
+  notice: string | null
 }
 
 
@@ -2186,6 +2222,8 @@ function createWindow(): void {
   }
 
   mainWindow.on('closed', () => {
+    workspacePathIndexWatcher?.close()
+    workspacePathIndexWatcher = null
     chatgptView = null
     chatgptLoaded = false
     mainWindow = null
@@ -2572,6 +2610,7 @@ ipcMain.handle('aider:start-task', async (event, input: unknown) => {
 
   const args = [
     '--model', AIDER_MODEL,
+    '--map-tokens', '1024',
     '--no-auto-commits',
     '--no-dirty-commits',
     '--no-gitignore',
@@ -5388,8 +5427,158 @@ ipcMain.handle('workspace:open-directory', async () => {
   }
 
   workspaceRoot = path.resolve(result.filePaths[0])
+  workspacePathIndex = null
+  workspacePathIndexWatcher?.close()
+  try {
+    workspacePathIndexWatcher = watchFileSystem(workspaceRoot, { recursive: true }, (_eventType, filename) => {
+      const relative = filename?.toString().replace(/\\/g, '/') ?? ''
+      if (/(^|\/)(node_modules|\.git|dist|build|coverage)(\/|$)/i.test(relative)) return
+      workspacePathIndex = null
+    })
+  } catch { workspacePathIndexWatcher = null }
 
   return workspaceRoot
+})
+
+// Persistent repository knowledge is stored outside project repositories.
+// The main process owns identity, filesystem traversal, hashes, and report writes.
+const REPOSITORY_KNOWLEDGE_SCHEMA = 1
+const REPOSITORY_SCAN_IGNORES = new Set([
+  '.git', '.hg', '.svn', 'node_modules', 'vendor', 'dist', 'build',
+  'coverage', '.next', '.nuxt', '.turbo', '.cache', '.venv', 'venv',
+  '__pycache__', '.idea', '.vscode', 'obsidian_temp',
+])
+const REPOSITORY_TEXT_EXTENSIONS = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.cts', '.mts', '.json',
+  '.jsonc', '.md', '.mdx', '.txt', '.yaml', '.yml', '.toml', '.ini',
+  '.css', '.scss', '.less', '.html', '.htm', '.vue', '.svelte', '.py',
+  '.pyi', '.go', '.rs', '.java', '.kt', '.kts', '.cs', '.fs', '.php',
+  '.rb', '.swift', '.sh', '.bash', '.ps1', '.sql', '.graphql', '.gql',
+  '.xml', '.gradle', '.properties', '.env.example', '.c', '.h', '.cpp',
+  '.hpp', '.cc', '.hh', '.proto', '.dart', '.ex', '.exs', '.erl', '.hrl',
+])
+
+function repositoryKnowledgePaths(root: string) {
+  const identity = createHash('sha256').update(root.toLowerCase()).digest('hex').slice(0, 12)
+  const safeName = path.basename(root).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48) || 'workspace'
+  const base = path.join(app.getPath('downloads'), 'obsidian_temp', 'workspaces', `${safeName}_${identity}`)
+  return { identity, base, context: path.join(base, 'repository-context') }
+}
+
+async function atomicWriteText(target: string, content: string): Promise<void> {
+  await fs.mkdir(path.dirname(target), { recursive: true })
+  const temporary = `${target}.${randomUUID()}.tmp`
+  await fs.writeFile(temporary, content, 'utf-8')
+  await fs.rename(temporary, target)
+}
+
+ipcMain.handle('repository-knowledge:get-location', async (event) => {
+  assertAuthorizedMainFrame(event)
+  if (!workspaceRoot) throw new Error('No workspace has been selected.')
+  const root = await fs.realpath(workspaceRoot)
+  const paths = repositoryKnowledgePaths(root)
+  await fs.mkdir(path.join(paths.context, 'partitions'), { recursive: true })
+  return { workspaceRoot: root, workspaceId: paths.identity, storageRoot: paths.base, contextDirectory: paths.context }
+})
+
+ipcMain.handle('repository-knowledge:scan-inventory', async (event) => {
+  assertAuthorizedMainFrame(event)
+  if (!workspaceRoot) throw new Error('No workspace has been selected.')
+  const root = await fs.realpath(workspaceRoot)
+  const paths = repositoryKnowledgePaths(root)
+  const files: Array<{ path: string; sizeBytes: number; modifiedAt: number; sha256: string }> = []
+  const directories: string[] = []
+  let skippedFiles = 0
+  let skippedDirectories = 0
+  let totalBytes = 0
+  const maxFiles = 20000
+  const maxFileBytes = 2 * 1024 * 1024
+  const queue = ['']
+  while (queue.length && files.length < maxFiles) {
+    const relativeDirectory = queue.shift()!
+    const absoluteDirectory = path.resolve(root, relativeDirectory)
+    if (isOutsideWorkspace(root, absoluteDirectory)) continue
+    let entries: import('node:fs').Dirent[]
+    try { entries = await fs.readdir(absoluteDirectory, { withFileTypes: true }) }
+    catch { skippedDirectories += 1; continue }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') && ['.git', '.hg', '.svn'].includes(entry.name)) { skippedDirectories += 1; continue }
+      const relativePath = path.posix.join(relativeDirectory.replace(/\\/g, '/'), entry.name)
+      if (entry.isSymbolicLink()) { skippedFiles += 1; continue }
+      if (entry.isDirectory()) {
+        if (REPOSITORY_SCAN_IGNORES.has(entry.name.toLowerCase())) { skippedDirectories += 1; continue }
+        directories.push(relativePath)
+        queue.push(relativePath)
+        continue
+      }
+      if (!entry.isFile()) { skippedFiles += 1; continue }
+      const extension = path.extname(entry.name).toLowerCase()
+      if (!REPOSITORY_TEXT_EXTENSIONS.has(extension) && !entry.name.endsWith('.env.example')) { skippedFiles += 1; continue }
+      try {
+        const absolutePath = path.join(root, relativePath)
+        const stat = await fs.stat(absolutePath)
+        if (stat.size > maxFileBytes) { skippedFiles += 1; continue }
+        const bytes = await fs.readFile(absolutePath)
+        if (bytes.includes(0)) { skippedFiles += 1; continue }
+        files.push({ path: relativePath.replace(/\\/g, '/'), sizeBytes: stat.size, modifiedAt: stat.mtimeMs, sha256: createHash('sha256').update(bytes).digest('hex') })
+        totalBytes += stat.size
+      } catch { skippedFiles += 1 }
+      if (files.length >= maxFiles) break
+    }
+  }
+  const previousManifestPath = path.join(paths.context, 'manifest.json')
+  let previousManifest: { files?: Array<{ path: string; sha256: string }> } | null = null
+  try { previousManifest = JSON.parse(await fs.readFile(previousManifestPath, 'utf-8')) as { files?: Array<{ path: string; sha256: string }> } } catch { /* first scan */ }
+  const previousByPath = new Map<string, string>((previousManifest?.files ?? []).map((file) => [file.path, file.sha256]))
+  const changed = files.filter((file) => previousByPath.get(file.path) !== file.sha256)
+  const currentPaths = new Set(files.map((file) => file.path))
+  const deleted = [...previousByPath.keys()].filter((filePath) => !currentPaths.has(filePath))
+  const manifest = {
+    schemaVersion: REPOSITORY_KNOWLEDGE_SCHEMA,
+    workspaceId: paths.identity,
+    workspaceRoot: root,
+    scannedAt: Date.now(),
+    complete: queue.length === 0 && files.length < maxFiles,
+    files,
+    directories,
+    changedPaths: changed.map((file) => file.path),
+    deletedPaths: deleted,
+    summary: { filesScanned: files.length, directoriesScanned: directories.length, totalBytes, skippedDirectories, skippedFiles, changedFiles: changed.length, deletedFiles: deleted.length },
+  }
+  await fs.mkdir(path.join(paths.context, 'partitions'), { recursive: true })
+  await atomicWriteText(previousManifestPath, JSON.stringify(manifest, null, 2))
+  const globalIndexPath = path.join(app.getPath('downloads'), 'obsidian_temp', 'global-index.json')
+  let globalIndex: { schemaVersion: number; workspaces: Array<{ workspaceId: string; workspaceRoot: string; storageRoot: string; lastScannedAt: number }> } = { schemaVersion: 1, workspaces: [] }
+  try { globalIndex = JSON.parse(await fs.readFile(globalIndexPath, 'utf-8')) as typeof globalIndex } catch { /* first workspace */ }
+  globalIndex.workspaces = (globalIndex.workspaces ?? []).filter((item) => item.workspaceId !== paths.identity)
+  globalIndex.workspaces.push({ workspaceId: paths.identity, workspaceRoot: root, storageRoot: paths.base, lastScannedAt: manifest.scannedAt })
+  await atomicWriteText(globalIndexPath, JSON.stringify(globalIndex, null, 2))
+  return { workspaceId: paths.identity, storageRoot: paths.base, contextDirectory: paths.context, manifest, changedFiles: changed, deletedPaths: deleted }
+})
+
+ipcMain.handle('repository-knowledge:write-document', async (event, relativeName: unknown, content: unknown) => {
+  assertAuthorizedMainFrame(event)
+  if (!workspaceRoot) throw new Error('No workspace has been selected.')
+  if (typeof relativeName !== 'string' || !/^(?:repository-index|architecture|dependencies|execution-flow|partitions\/partition-[0-9]{3,6})\.md$/.test(relativeName)) throw new Error('Invalid repository knowledge document name.')
+  if (typeof content !== 'string' || content.length > 2 * 1024 * 1024) throw new Error('Invalid repository knowledge document content.')
+  const root = await fs.realpath(workspaceRoot)
+  const paths = repositoryKnowledgePaths(root)
+  const target = path.resolve(paths.context, relativeName)
+  if (isOutsideWorkspace(paths.context, target)) throw new Error('Invalid repository knowledge destination.')
+  await atomicWriteText(target, content)
+  return { path: target, bytesWritten: Buffer.byteLength(content, 'utf-8') }
+})
+
+ipcMain.handle('repository-knowledge:read-document', async (event, relativeName: unknown) => {
+  assertAuthorizedMainFrame(event)
+  if (!workspaceRoot) throw new Error('No workspace has been selected.')
+  if (typeof relativeName !== 'string' || !/^(?:repository-index|architecture|dependencies|execution-flow|manifest)\.md$|^manifest\.json$|^partitions\/partition-[0-9]{3,6}\.md$/.test(relativeName)) throw new Error('Invalid repository knowledge document name.')
+  const root = await fs.realpath(workspaceRoot)
+  const paths = repositoryKnowledgePaths(root)
+  const target = path.resolve(paths.context, relativeName)
+  if (isOutsideWorkspace(paths.context, target)) throw new Error('Invalid repository knowledge path.')
+  return { path: target, content: await fs.readFile(target, 'utf-8') }
 })
 
 // Read workspace directory contents
@@ -5446,6 +5635,351 @@ ipcMain.handle(
   },
 )
 
+// Search the selected workspace directly. Search strings are treated as
+// literal text; no shell command or model-provided path is executed.
+ipcMain.handle('terminal:create', async (event, input: { cols?: number; rows?: number } = {}) => {
+  assertAuthorizedMainFrame(event)
+  if (!workspaceRoot) throw new Error('Select a workspace before opening a terminal.')
+  const root = await fs.realpath(workspaceRoot)
+  const shell = 'powershell.exe'
+  const sessionId = randomUUID()
+  const terminalPty = pty.spawn(shell, ['-NoLogo'], {
+    name: 'xterm-256color', cols: Math.max(20, Math.min(300, Number(input.cols) || 100)),
+    rows: Math.max(5, Math.min(100, Number(input.rows) || 24)), cwd: root,
+    env: { ...process.env, TERM: 'xterm-256color' }, useConpty: true,
+  })
+  const owner = event.sender.id
+  terminalSessions.set(sessionId, { process: terminalPty, owner, workspace: root })
+  terminalPty.onData((data) => {
+    if (!event.sender.isDestroyed()) event.sender.send('terminal:data', { sessionId, data })
+  })
+  terminalPty.onExit(({ exitCode, signal }) => {
+    terminalSessions.delete(sessionId)
+    if (!event.sender.isDestroyed()) event.sender.send('terminal:exit', { sessionId, exitCode, signal })
+  })
+  return { sessionId, shell, cwd: root }
+})
+
+ipcMain.handle('terminal:write', (event, sessionId: unknown, data: unknown) => {
+  assertAuthorizedMainFrame(event)
+  if (typeof sessionId !== 'string' || typeof data !== 'string' || data.length > 64 * 1024) throw new Error('Invalid terminal input.')
+  const session = terminalSessions.get(sessionId)
+  if (!session || session.owner !== event.sender.id || session.workspace !== workspaceRoot) throw new Error('Terminal session is unavailable.')
+  session.process.write(data)
+})
+
+ipcMain.handle('terminal:resize', (event, sessionId: unknown, cols: unknown, rows: unknown) => {
+  assertAuthorizedMainFrame(event)
+  const session = typeof sessionId === 'string' ? terminalSessions.get(sessionId) : undefined
+  if (!session || session.owner !== event.sender.id) return
+  const safeCols = Number(cols), safeRows = Number(rows)
+  if (Number.isInteger(safeCols) && Number.isInteger(safeRows)) session.process.resize(Math.max(20, Math.min(300, safeCols)), Math.max(5, Math.min(100, safeRows)))
+})
+
+ipcMain.handle('terminal:close', (event, sessionId: unknown) => {
+  assertAuthorizedMainFrame(event)
+  const session = typeof sessionId === 'string' ? terminalSessions.get(sessionId) : undefined
+  if (!session || session.owner !== event.sender.id) return
+  terminalSessions.delete(sessionId as string)
+  session.process.kill()
+})
+
+function searchWithRipgrep(root: string, query: string, maxMatches: number): Promise<WorkspaceSearchResult | null> {
+  return new Promise((resolve) => {
+    const args = [
+      '--json', '--fixed-strings', '--ignore-case', '--hidden', '--max-count', '20',
+      '--max-columns', '1600', '--max-columns-preview',
+      '--glob', '!**/.git/**', '--glob', '!**/node_modules/**', '--glob', '!**/vendor/**',
+      '--glob', '!**/dist/**', '--glob', '!**/build/**', '--glob', '!**/coverage/**',
+      '--glob', '!**/.next/**', '--glob', '!**/.cache/**', '--glob', '!**/.venv/**',
+      '--glob', '!**/target/**', '--glob', '!**/.env', '--glob', '!**/.env.*',
+      '--', query, '.',
+    ]
+    let child: ChildProcess
+    try { child = spawn('rg', args, { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }) }
+    catch { resolve(null); return }
+    const matches: WorkspaceSearchMatch[] = []
+    const searchedFiles = new Set<string>()
+    let carry = ''
+    let outputBytes = 0
+    let omittedMatches = 0
+    let summaryFilesScanned = 0
+    let complete = true
+    let timedOut = false
+    let settled = false
+    const timeout = setTimeout(() => { timedOut = true; complete = false; child.kill() }, 8000)
+    const settle = (result: WorkspaceSearchResult | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      resolve(result)
+    }
+    child.stdout?.on('data', (chunk: Buffer) => {
+      outputBytes += chunk.length
+      if (outputBytes > 3 * 1024 * 1024) { complete = false; child.kill(); return }
+      carry += chunk.toString('utf-8')
+      let newline = carry.indexOf('\n')
+      while (newline >= 0) {
+        const line = carry.slice(0, newline)
+        carry = carry.slice(newline + 1)
+        try {
+          const event = JSON.parse(line) as {
+            type?: string
+            data?: { path?: { text?: string }; lines?: { text?: string }; line_number?: number; stats?: { searches?: number } }
+          }
+          if (event.type === 'summary') summaryFilesScanned = event.data?.stats?.searches ?? summaryFilesScanned
+          if (event.type === 'match' && event.data?.path?.text && Number.isSafeInteger(event.data.line_number)) {
+            const relativePath = event.data.path.text.replace(/^\.\//, '').replace(/\\/g, '/')
+            searchedFiles.add(relativePath)
+            const raw = (event.data.lines?.text ?? '').replace(/[\r\n]+$/, '')
+            if (matches.length < maxMatches) matches.push({ path: relativePath, line: event.data.line_number!, content: raw.slice(0, 1000), contentTruncated: raw.length > 1000 })
+            else { omittedMatches += 1; complete = false; child.kill() }
+          }
+        } catch { /* Ignore an unparsable rg event and use the fallback scanner if rg exits abnormally. */ }
+        newline = carry.indexOf('\n')
+      }
+    })
+    child.once('error', () => settle(null))
+    child.once('close', (code) => {
+      if (code !== 0 && code !== 1 && !timedOut && complete) { settle(null); return }
+      const notice = complete ? null : timedOut
+        ? `Search stopped after 8 seconds; results may be incomplete (${omittedMatches} matches omitted).`
+        : `Search reached an output or match limit; results may be incomplete (${omittedMatches} matches omitted).`
+      settle({ query, matches, filesScanned: summaryFilesScanned || searchedFiles.size, complete, omittedMatches, notice })
+    })
+  })
+}
+
+function listWorkspacePathsWithRipgrep(root: string): Promise<{ paths: WorkspacePathSearchResult['matches']; complete: boolean } | null> {
+  return new Promise((resolve) => {
+    const args = [
+      '--files', '--hidden', '--glob', '!**/.git/**', '--glob', '!**/node_modules/**',
+      '--glob', '!**/vendor/**', '--glob', '!**/dist/**', '--glob', '!**/build/**',
+      '--glob', '!**/coverage/**', '--glob', '!**/.next/**', '--glob', '!**/.cache/**',
+      '--glob', '!**/.venv/**', '--glob', '!**/target/**', '--glob', '!**/.env',
+      '--glob', '!**/.env.*', '--', '.',
+    ]
+    let child: ChildProcess
+    try { child = spawn('rg', args, { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }) }
+    catch { resolve(null); return }
+    const pathMap = new Map<string, WorkspacePathSearchResult['matches'][number]>()
+    let carry = ''
+    let outputBytes = 0
+    let complete = true
+    let settled = false
+    const timeout = setTimeout(() => { complete = false; child.kill() }, 10000)
+    const settle = (result: { paths: WorkspacePathSearchResult['matches']; complete: boolean } | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      resolve(result)
+    }
+    const addFilePath = (rawPath: string) => {
+      const normalized = rawPath.replace(/^\.\//, '').replace(/\\/g, '/')
+      if (!normalized || normalized.startsWith('.env/')) return
+      pathMap.set(normalized, { path: normalized, name: path.posix.basename(normalized), type: 'file' })
+      const segments = normalized.split('/')
+      for (let index = 1; index < segments.length; index += 1) {
+        const folder = segments.slice(0, index).join('/')
+        if (!pathMap.has(folder)) pathMap.set(folder, { path: folder, name: segments[index - 1], type: 'directory' })
+      }
+      if (pathMap.size >= 50000) { complete = false; child.kill() }
+    }
+    child.stdout?.on('data', (chunk: Buffer) => {
+      outputBytes += chunk.length
+      if (outputBytes > 8 * 1024 * 1024) { complete = false; child.kill(); return }
+      carry += chunk.toString('utf-8')
+      const lines = carry.split(/\r?\n/)
+      carry = lines.pop() ?? ''
+      lines.forEach(addFilePath)
+    })
+    child.once('error', () => settle(null))
+    child.once('close', (code) => {
+      if (carry) addFilePath(carry)
+      if (code !== 0 && code !== 1 && complete) { settle(null); return }
+      settle({ paths: [...pathMap.values()], complete })
+    })
+  })
+}
+
+ipcMain.handle('workspace:search', async (event, input: unknown): Promise<WorkspaceSearchResult> => {
+  assertAuthorizedMainFrame(event)
+  if (!workspaceRoot) throw new Error('No workspace has been selected.')
+  if (!input || typeof input !== 'object') throw new Error('Invalid workspace search request.')
+  const request = input as { query?: unknown; maxMatches?: unknown }
+  if (typeof request.query !== 'string' || request.query.trim().length < 2 || request.query.length > 120) {
+    throw new Error('Search text must contain 2–120 characters.')
+  }
+  const query = request.query.trim()
+  const maxMatches = Number.isSafeInteger(request.maxMatches)
+    ? Math.max(1, Math.min(300, request.maxMatches as number))
+    : 100
+  const root = await fs.realpath(workspaceRoot)
+  const ripgrepResults = await searchWithRipgrep(root, query, maxMatches)
+  if (ripgrepResults) return ripgrepResults
+  const excluded = new Set([
+    '.git', '.hg', '.svn', 'node_modules', 'vendor', 'dist', 'build', 'coverage',
+    '.next', '.nuxt', '.turbo', '.cache', '.venv', 'venv', '__pycache__',
+    'target', 'out', 'release', 'obsidian_temp',
+  ])
+  const allowedExtensions = new Set([
+    '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.cts', '.mts', '.json', '.jsonc',
+    '.md', '.mdx', '.txt', '.yaml', '.yml', '.toml', '.ini', '.css', '.scss',
+    '.html', '.htm', '.vue', '.svelte', '.py', '.go', '.rs', '.java', '.kt', '.cs',
+    '.php', '.rb', '.swift', '.sh', '.ps1', '.sql', '.graphql', '.xml', '.c', '.h',
+    '.cpp', '.hpp', '.proto', '.dart', '.ex', '.exs', '.gradle', '.properties',
+  ])
+  const startedAt = Date.now()
+  const maxDurationMs = 8000
+  const maxFiles = 12000
+  const maxFileBytes = 1024 * 1024
+  const queue = ['']
+  const matches: WorkspaceSearchMatch[] = []
+  let filesScanned = 0
+  let omittedMatches = 0
+  let complete = true
+  const needle = query.toLocaleLowerCase()
+
+  while (queue.length > 0) {
+    if (Date.now() - startedAt > maxDurationMs || filesScanned >= maxFiles) {
+      complete = false
+      break
+    }
+    const relativeDirectory = queue.shift()!
+    const absoluteDirectory = path.resolve(root, relativeDirectory)
+    if (isOutsideWorkspace(root, absoluteDirectory)) continue
+    let entries: import('node:fs').Dirent[]
+    try {
+      entries = await fs.readdir(absoluteDirectory, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name))
+    for (const entry of entries) {
+      if (Date.now() - startedAt > maxDurationMs || filesScanned >= maxFiles) {
+        complete = false
+        break
+      }
+      if (entry.isSymbolicLink() || entry.name === '.env' || entry.name.startsWith('.env.')) continue
+      const relativePath = path.posix.join(relativeDirectory.replace(/\\/g, '/'), entry.name)
+      if (entry.isDirectory()) {
+        if (!excluded.has(entry.name.toLowerCase())) queue.push(relativePath)
+        continue
+      }
+      if (!entry.isFile() || !allowedExtensions.has(path.extname(entry.name).toLowerCase())) continue
+      filesScanned += 1
+      try {
+        const absoluteFilePath = path.join(root, relativePath)
+        const stat = await fs.lstat(absoluteFilePath)
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maxFileBytes) continue
+        const bytes = await fs.readFile(absoluteFilePath)
+        if (bytes.includes(0)) continue
+        const lines = bytes.toString('utf8').split(/\r\n|\n|\r/)
+        for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+          if (!lines[lineIndex].toLocaleLowerCase().includes(needle)) continue
+          if (matches.length < maxMatches) {
+            matches.push({
+              path: relativePath.replace(/\\/g, '/'),
+              line: lineIndex + 1,
+              content: lines[lineIndex].slice(0, 1000),
+              contentTruncated: lines[lineIndex].length > 1000,
+            })
+          } else {
+            omittedMatches += 1
+          }
+        }
+      } catch {
+        // Unreadable and concurrently removed files are skipped; the bounded
+        // inventory still reports whether a global scan limit was reached.
+      }
+    }
+    if (!complete) break
+  }
+
+  if (queue.length > 0) complete = false
+  return {
+    query,
+    matches,
+    filesScanned,
+    complete,
+    omittedMatches,
+    notice: complete
+      ? null
+      : `Search stopped at a safety limit after scanning ${filesScanned} files; results may be incomplete.`,
+  }
+})
+
+// Search file and folder names without reading file contents. This makes
+// named-file requests independent of the repository context index and model.
+ipcMain.handle('workspace:find-paths', async (event, input: unknown): Promise<WorkspacePathSearchResult> => {
+  assertAuthorizedMainFrame(event)
+  if (!workspaceRoot) throw new Error('No workspace has been selected.')
+  if (!input || typeof input !== 'object') throw new Error('Invalid workspace path search request.')
+  const request = input as { query?: unknown; maxMatches?: unknown }
+  if (typeof request.query !== 'string' || request.query.trim().length < 1 || request.query.length > 160) throw new Error('File search text must contain 1–160 characters.')
+  const query = request.query.trim().toLocaleLowerCase()
+  const maxMatches = Number.isSafeInteger(request.maxMatches) ? Math.max(1, Math.min(200, request.maxMatches as number)) : 60
+  const root = await fs.realpath(workspaceRoot)
+  const directPath = path.resolve(root, request.query.trim())
+  if (!isOutsideWorkspace(root, directPath)) {
+    try {
+      const directStat = await fs.stat(directPath)
+      const directType = directStat.isDirectory() ? 'directory' : directStat.isFile() ? 'file' : null
+      if (directType) {
+        const relativePath = path.relative(root, directPath).replace(/\\/g, '/')
+        return { query: request.query.trim(), matches: [{ path: relativePath, name: path.basename(directPath), type: directType }], directoriesScanned: 0, complete: true, notice: null }
+      }
+    } catch { /* Search by basename below when the exact root-relative path is absent. */ }
+  }
+  const excluded = new Set(['.git', '.hg', '.svn', 'node_modules', 'vendor', 'dist', 'build', 'coverage', '.next', '.nuxt', '.turbo', '.cache', '.venv', 'venv', '__pycache__', 'target', 'out', 'release', 'obsidian_temp'])
+  if (!workspacePathIndex || workspacePathIndex.workspaceRoot !== root || Date.now() - workspacePathIndex.indexedAt > 30 * 60 * 1000) {
+    const rgPaths = await listWorkspacePathsWithRipgrep(root)
+    if (rgPaths) {
+      workspacePathIndex = {
+        workspaceRoot: root,
+        indexedAt: Date.now(),
+        paths: rgPaths.paths,
+        directoriesScanned: 0,
+        complete: rgPaths.complete,
+        notice: rgPaths.complete ? null : 'File index reached a safety limit; some paths may be missing.',
+      }
+    } else {
+    const startedAt = Date.now()
+    const queue = ['']
+    const paths: WorkspacePathSearchResult['matches'] = []
+    let directoriesScanned = 0
+    let complete = true
+    while (queue.length > 0) {
+      if (Date.now() - startedAt > 10000 || directoriesScanned >= 12000 || paths.length >= 50000) { complete = false; break }
+      const relativeDirectory = queue.shift()!
+      const absoluteDirectory = path.resolve(root, relativeDirectory)
+      if (isOutsideWorkspace(root, absoluteDirectory)) continue
+      let entries: import('node:fs').Dirent[]
+      try { entries = await fs.readdir(absoluteDirectory, { withFileTypes: true }) } catch { continue }
+      directoriesScanned += 1
+      for (const entry of entries) {
+        if (entry.isSymbolicLink() || entry.name === '.env' || entry.name.startsWith('.env.')) continue
+        const relativePath = path.posix.join(relativeDirectory.replace(/\\/g, '/'), entry.name)
+        if (entry.isDirectory()) {
+          if (excluded.has(entry.name.toLowerCase())) continue
+          paths.push({ path: relativePath, name: entry.name, type: 'directory' })
+          queue.push(relativePath)
+        } else if (entry.isFile()) paths.push({ path: relativePath, name: entry.name, type: 'file' })
+      }
+    }
+    const indexNotice = complete ? null : `File index stopped after scanning ${directoriesScanned} folders; some paths may be missing.`
+    workspacePathIndex = { workspaceRoot: root, indexedAt: Date.now(), paths, directoriesScanned, complete, notice: indexNotice }
+    }
+  }
+  const indexedPath = workspacePathIndex
+  const matches = indexedPath.paths.filter((item) => item.path.toLocaleLowerCase().includes(query) || item.name.toLocaleLowerCase().includes(query))
+  matches.sort((left, right) => {
+    const rank = (item: WorkspacePathSearchResult['matches'][number]) => item.name.toLocaleLowerCase() === query ? 0 : item.name.toLocaleLowerCase().startsWith(query) ? 1 : 2
+    return rank(left) - rank(right) || left.path.localeCompare(right.path)
+  })
+  return { query: request.query.trim(), matches: matches.slice(0, maxMatches), directoriesScanned: indexedPath.directoriesScanned, complete: indexedPath.complete, notice: indexedPath.notice }
+})
+
 // Read a file from the selected workspace
 ipcMain.handle(
   'workspace:read-file',
@@ -5475,6 +6009,76 @@ ipcMain.handle(
     return {
       path: relativePath,
       content: fileBuffer.toString('utf-8'),
+    }
+  },
+)
+
+// Read an exact line range from a file in the currently selected workspace.
+// Line numbers are added by the main process so the model cannot invent them.
+ipcMain.handle(
+  'workspace:read-file-range',
+  async (
+    event,
+    relativePath: unknown,
+    startLine: unknown,
+    endLine: unknown,
+  ): Promise<{
+    path: string
+    sizeBytes: number
+    totalLines: number
+    startLine: number
+    endLine: number
+    content: string
+  }> => {
+    assertAuthorizedMainFrame(event)
+    validateRelativeFilePath(relativePath)
+
+    if (!Number.isSafeInteger(startLine) || (startLine as number) < 1) {
+      throw new Error('The starting line must be a positive integer.')
+    }
+    if (!Number.isSafeInteger(endLine) || (endLine as number) < (startLine as number)) {
+      throw new Error('The ending line must be an integer greater than or equal to the starting line.')
+    }
+
+    const requestedStart = startLine as number
+    const requestedEnd = endLine as number
+    if (requestedEnd - requestedStart > 399) {
+      throw new Error('A single file read is limited to 400 lines. Request a smaller range.')
+    }
+
+    const realFilePath = await resolveWorkspaceFile(relativePath)
+    const fileStats = await fs.stat(realFilePath)
+    if (!fileStats.isFile()) {
+      throw new Error('The selected path is not a file.')
+    }
+    if (fileStats.size > MAX_FILE_SIZE) {
+      throw new Error('File is too large. Maximum supported size is 5 MB.')
+    }
+
+    const fileBuffer = await fs.readFile(realFilePath)
+    if (fileBuffer.includes(0)) {
+      throw new Error('Binary files cannot be read as text.')
+    }
+
+    const fileContent = fileBuffer.toString('utf-8')
+    const lines = fileContent.split(/\r\n|\n|\r/)
+    if (requestedStart > lines.length) {
+      throw new Error(`Requested starting line ${requestedStart} is beyond the end of the file (${lines.length} lines).`)
+    }
+
+    const actualEnd = Math.min(requestedEnd, lines.length)
+    const numberedContent = lines
+      .slice(requestedStart - 1, actualEnd)
+      .map((line, index) => `${requestedStart + index}\t${line}`)
+      .join('\n')
+
+    return {
+      path: relativePath,
+      sizeBytes: fileStats.size,
+      totalLines: lines.length,
+      startLine: requestedStart,
+      endLine: actualEnd,
+      content: numberedContent,
     }
   },
 )
