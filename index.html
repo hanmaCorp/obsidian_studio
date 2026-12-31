@@ -71,13 +71,22 @@
     .step h3 { margin: 1px 0 5px; font-size: .98rem; }
     .step p { margin: 0; color: var(--muted); font-size: .87rem; }
     .gallery-section { border-block: 1px solid var(--line); background: #131417; }
-    .gallery { display: grid; grid-template-columns: repeat(12,1fr); gap: 15px; }
-    .shot { grid-column: span 4; margin: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 17px; background: var(--panel); }
-    .shot.wide { grid-column: span 8; }
-    .shot img { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; background: #0a0b0c; }
-    .shot figcaption { padding: 13px 15px 15px; }
-    .shot figcaption strong { display: block; font-size: .87rem; }
-    .shot figcaption span { color: var(--muted); font-size: .77rem; }
+    .gallery { display: grid; gap: 16px; }
+    .shot { display: grid; grid-template-columns: minmax(0,1.2fr) minmax(220px,.8fr); align-items: stretch; margin: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 18px; background: var(--panel); }
+    .shot-media { position: relative; display: block; width: 100%; min-width: 0; padding: 0; border: 0; border-right: 1px solid var(--line); background: #090a0c; cursor: zoom-in; }
+    .shot-media img { display: block; width: 100%; height: 100%; min-height: 250px; aspect-ratio: 16 / 9; object-fit: contain; }
+    .shot-zoom { position: absolute; right: 12px; bottom: 12px; padding: 8px 11px; border: 1px solid #ffffff35; border-radius: 10px; background: #111217dd; color: var(--ink); font: inherit; font-size: .75rem; font-weight: 700; opacity: .92; }
+    .shot-media:hover .shot-zoom, .shot-media:focus-visible .shot-zoom { color: var(--gold-bright); border-color: var(--gold); }
+    .shot figcaption { display: flex; flex-direction: column; justify-content: center; padding: clamp(22px,4vw,48px); }
+    .shot figcaption strong { display: block; margin: 9px 0 10px; font-size: clamp(1.05rem,2vw,1.45rem); letter-spacing: -.025em; }
+    .shot figcaption span { color: var(--muted); font-size: .93rem; }
+    .shot-index { color: var(--gold-bright); font-size: .7rem; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; }
+    .image-viewer { width: min(96vw,1500px); max-width: none; max-height: 94vh; padding: 0; overflow: hidden; border: 1px solid #ffffff2b; border-radius: 18px; background: #111216; color: var(--ink); box-shadow: 0 30px 100px #000b; }
+    .image-viewer::backdrop { background: #050608e8; backdrop-filter: blur(7px); }
+    .viewer-head { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+    .viewer-title { overflow: hidden; color: #dedbd4; font-size: .85rem; text-overflow: ellipsis; white-space: nowrap; }
+    .viewer-close { flex: none; padding: 7px 11px; border: 1px solid var(--line); border-radius: 9px; background: #202126; color: var(--ink); font: inherit; cursor: pointer; }
+    .image-viewer img { display: block; width: 100%; max-height: calc(94vh - 54px); object-fit: contain; background: #08090b; }
     .overview { display: grid; grid-template-columns: 1fr 1fr; gap: 34px; align-items: start; }
     .overview-card { padding: 28px; border: 1px solid var(--line); border-radius: var(--radius); background: linear-gradient(145deg,#1a1c20,#141518); }
     .overview-card h3 { margin: 0 0 12px; }
@@ -95,7 +104,6 @@
       .hero { gap: 34px; padding-top: 54px; }
       .workflow-intro { position: static; }
       .features { grid-template-columns: repeat(2,1fr); }
-      .shot, .shot.wide { grid-column: span 6; }
       .top-links a:not(.button) { display: none; }
     }
     @media (max-width: 520px) {
@@ -104,7 +112,9 @@
       .hero { padding-block: 42px; }
       .features, .stats { grid-template-columns: 1fr; }
       .stat + .stat { border-left: 0; border-top: 1px solid var(--line); }
-      .shot, .shot.wide { grid-column: span 12; }
+      .shot { grid-template-columns: 1fr; }
+      .shot-media { border-right: 0; border-bottom: 1px solid var(--line); }
+      .shot-media img { min-height: 0; }
       .cta { padding: 30px 20px; }
       footer { flex-direction: column; }
     }
@@ -184,17 +194,17 @@
           <p>These screenshots follow a small game request from repository exploration through code review and execution.</p>
         </div>
         <div class="gallery">
-          <figure class="shot wide"><img src="images/01-homepage.png" alt="Obsidian Studio home workspace showing its main panels" loading="lazy"><figcaption><strong>01 · The workspace</strong><span>Explorer, editor, assistant and terminal are brought together.</span></figcaption></figure>
-          <figure class="shot"><img src="images/02-repository-examination.png" alt="Assistant examining project files and repository context" loading="lazy"><figcaption><strong>02 · Repository examination</strong><span>Ask questions with project files in reach.</span></figcaption></figure>
-          <figure class="shot"><img src="images/03-workspace-editor.png" alt="Code open in the Obsidian Studio editor" loading="lazy"><figcaption><strong>03 · Workspace editor</strong><span>Inspect and work with a project file.</span></figcaption></figure>
-          <figure class="shot"><img src="images/04-safe-agent-modes.png" alt="Assistant controls for local and cloud agent modes" loading="lazy"><figcaption><strong>04 · Assistant modes</strong><span>Choose between local and cloud assistance.</span></figcaption></figure>
-          <figure class="shot"><img src="images/05-theme-switch.png" alt="Obsidian Studio showing its alternate theme" loading="lazy"><figcaption><strong>05 · Personalize the view</strong><span>Switch the workspace theme.</span></figcaption></figure>
-          <figure class="shot wide"><img src="images/06-game-request-and-streamed-code.png" alt="A game request in chat with generated code appearing in the conversation" loading="lazy"><figcaption><strong>06 · Describe what to build</strong><span>Chat guides the request and shows the generated work.</span></figcaption></figure>
-          <figure class="shot"><img src="images/07-staged-file-proposal.png" alt="A staged file proposal waiting for the user's review" loading="lazy"><figcaption><strong>07 · Staged proposal</strong><span>Proposed files wait for your decision.</span></figcaption></figure>
-          <figure class="shot"><img src="images/08-before-after-diff.png" alt="Before and after code diff for a proposed change" loading="lazy"><figcaption><strong>08 · Review the diff</strong><span>See what will change before applying it.</span></figcaption></figure>
-          <figure class="shot"><img src="images/09-terminal-approval.png" alt="Terminal command approval with command details" loading="lazy"><figcaption><strong>09 · Approve a run</strong><span>Review the command before it reaches the terminal.</span></figcaption></figure>
-          <figure class="shot"><img src="images/10-game-created-and-run.png" alt="The created game open and running from the workspace" loading="lazy"><figcaption><strong>10 · Created and running</strong><span>Try the result after the approved steps.</span></figcaption></figure>
-          <figure class="shot wide"><img src="images/11-gameplay.png" alt="Gameplay screen from the small game made in Obsidian Studio" loading="lazy"><figcaption><strong>11 · Play the result</strong><span>From a chat request to a playable project.</span></figcaption></figure>
+          <figure class="shot"><button class="shot-media" type="button" data-title="01 · The workspace" aria-label="Maximize screenshot: The workspace"><img src="images/01-homepage.png" alt="Obsidian Studio home workspace showing its main panels" loading="lazy"><span class="shot-zoom">Maximize ↗</span></button><figcaption><span class="shot-index">Walkthrough · 01</span><strong>The workspace</strong><span>Explorer, editor, assistant and terminal are brought together in one desktop workspace.</span></figcaption></figure>
+          <figure class="shot"><button class="shot-media" type="button" data-title="02 · Repository examination" aria-label="Maximize screenshot: Repository examination"><img src="images/02-repository-examination.png" alt="Assistant examining project files and repository context" loading="lazy"><span class="shot-zoom">Maximize ↗</span></button><figcaption><span class="shot-index">Walkthrough · 02</span><strong>Repository examination</strong><span>Ask questions about a project while keeping its files and repository context close by.</span></figcaption></figure>
+          <figure class="shot"><button class="shot-media" type="button" data-title="03 · Workspace editor" aria-label="Maximize screenshot: Workspace editor"><img src="images/03-workspace-editor.png" alt="Code open in the Obsidian Studio editor" loading="lazy"><span class="shot-zoom">Maximize ↗</span></button><figcaption><span class="shot-index">Walkthrough · 03</span><strong>Workspace editor</strong><span>Open project files and inspect code alongside the assistant and other workspace tools.</span></figcaption></figure>
+          <figure class="shot"><button class="shot-media" type="button" data-title="04 · Assistant modes" aria-label="Maximize screenshot: Assistant modes"><img src="images/04-safe-agent-modes.png" alt="Assistant controls for local and cloud agent modes" loading="lazy"><span class="shot-zoom">Maximize ↗</span></button><figcaption><span class="shot-index">Walkthrough · 04</span><strong>Local and cloud assistants</strong><span>Choose local Ollama assistance or cloud GPT depending on the task and available setup.</span></figcaption></figure>
+          <figure class="shot"><button class="shot-media" type="button" data-title="05 · Theme switch" aria-label="Maximize screenshot: Theme switch"><img src="images/05-theme-switch.png" alt="Obsidian Studio showing its alternate theme" loading="lazy"><span class="shot-zoom">Maximize ↗</span></button><figcaption><span class="shot-index">Walkthrough · 05</span><strong>Make the workspace yours</strong><span>Switch the app’s appearance to suit your preferred working environment.</span></figcaption></figure>
+          <figure class="shot"><button class="shot-media" type="button" data-title="06 · Request and streamed code" aria-label="Maximize screenshot: Request and streamed code"><img src="images/06-game-request-and-streamed-code.png" alt="A game request in chat with generated code appearing in the conversation" loading="lazy"><span class="shot-zoom">Maximize ↗</span></button><figcaption><span class="shot-index">Walkthrough · 06</span><strong>Describe what you want to build</strong><span>Give the assistant a feature request and follow its response and generated code in the conversation.</span></figcaption></figure>
+          <figure class="shot"><button class="shot-media" type="button" data-title="07 · Staged file proposal" aria-label="Maximize screenshot: Staged file proposal"><img src="images/07-staged-file-proposal.png" alt="A staged file proposal waiting for the user's review" loading="lazy"><span class="shot-zoom">Maximize ↗</span></button><figcaption><span class="shot-index">Walkthrough · 07</span><strong>Review a staged proposal</strong><span>See which files are part of the proposed change before anything is applied.</span></figcaption></figure>
+          <figure class="shot"><button class="shot-media" type="button" data-title="08 · Before and after diff" aria-label="Maximize screenshot: Before and after diff"><img src="images/08-before-after-diff.png" alt="Before and after code diff for a proposed change" loading="lazy"><span class="shot-zoom">Maximize ↗</span></button><figcaption><span class="shot-index">Walkthrough · 08</span><strong>Inspect the code diff</strong><span>Compare the current file with the proposed version, then decide whether to apply it.</span></figcaption></figure>
+          <figure class="shot"><button class="shot-media" type="button" data-title="09 · Terminal approval" aria-label="Maximize screenshot: Terminal approval"><img src="images/09-terminal-approval.png" alt="Terminal command approval with command details" loading="lazy"><span class="shot-zoom">Maximize ↗</span></button><figcaption><span class="shot-index">Walkthrough · 09</span><strong>Approve a terminal command</strong><span>Review the command separately and approve it before it runs in the integrated terminal.</span></figcaption></figure>
+          <figure class="shot"><button class="shot-media" type="button" data-title="10 · Game created and run" aria-label="Maximize screenshot: Game created and run"><img src="images/10-game-created-and-run.png" alt="The created game open and running from the workspace" loading="lazy"><span class="shot-zoom">Maximize ↗</span></button><figcaption><span class="shot-index">Walkthrough · 10</span><strong>Run and check the result</strong><span>After reviewing the code and approving the run step, launch the created project and see how it behaves.</span></figcaption></figure>
+          <figure class="shot"><button class="shot-media" type="button" data-title="11 · Gameplay" aria-label="Maximize screenshot: Gameplay"><img src="images/11-gameplay.png" alt="Gameplay screen from the small game made in Obsidian Studio" loading="lazy"><span class="shot-zoom">Maximize ↗</span></button><figcaption><span class="shot-index">Walkthrough · 11</span><strong>Play the result</strong><span>A small game provides a clear end-to-end example, from a chat request to a playable result.</span></figcaption></figure>
         </div>
       </div>
     </section>
@@ -234,6 +244,28 @@
     <span>Made for focused, human-guided coding.</span>
     <a href="#top">Back to top ↑</a>
   </footer>
-  <script>document.getElementById('year').textContent = new Date().getFullYear();</script>
+  <dialog class="image-viewer" aria-label="Expanded screenshot">
+    <div class="viewer-head"><span class="viewer-title"></span><button class="viewer-close" type="button">Close ✕</button></div>
+    <img alt="Expanded screenshot">
+  </dialog>
+  <script>
+    document.getElementById('year').textContent = new Date().getFullYear();
+    const imageViewer = document.querySelector('.image-viewer');
+    const viewerImage = imageViewer.querySelector('img');
+    const viewerTitle = imageViewer.querySelector('.viewer-title');
+    document.querySelectorAll('.shot-media').forEach((control) => {
+      control.addEventListener('click', () => {
+        const image = control.querySelector('img');
+        viewerImage.src = image.src;
+        viewerImage.alt = image.alt;
+        viewerTitle.textContent = control.dataset.title || image.alt;
+        imageViewer.showModal();
+      });
+    });
+    imageViewer.querySelector('.viewer-close').addEventListener('click', () => imageViewer.close());
+    imageViewer.addEventListener('click', (event) => {
+      if (event.target === imageViewer) imageViewer.close();
+    });
+  </script>
 </body>
 </html>
